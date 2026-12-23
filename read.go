@@ -3,6 +3,7 @@ package excelizex
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -15,8 +16,10 @@ import (
 // Validator validates a bound row before Collect/Each invokes the business callback.
 // The library does not interpret validate struct tags; wire your project's validator here.
 //
-// Row is passed by pointer (&row) so validators using Struct() (e.g. playground/validator)
-// can set fields on the bound value.
+// The row is always passed as *Row (a pointer to the bound struct), including when T is
+// already a pointer type. Validators using Struct() (e.g. playground/validator) can set
+// fields on the bound value. Callers that relied on receiving **Row when T is *Row need
+// to adjust to the unified *Row contract.
 type Validator interface {
 	Validate(row any) error
 }
@@ -37,6 +40,9 @@ func (r *ReadBuilder[T]) Validate(v ...Validator) *ReadBuilder[T] {
 }
 
 // Collect reads all rows into a slice (sequential, safe for aggregation).
+// Row-level bind/validation errors are recorded in Result; a non-nil error is
+// returned for configuration/header errors, FailFast aborts, or context cancellation.
+// Result.Complete reports whether every data row was scanned normally.
 func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
 	sc, err := r.schemaForRead()
 	if err != nil {
@@ -69,6 +75,9 @@ func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
 	}
 	res.setHeaders(mapping.Headers)
 	dataStart := lyt.DataStartRow()
+	if err := ctx.Err(); err != nil {
+		return nil, res, err
+	}
 	var out []T
 	for i := dataStart - 1; i < len(rows); i++ {
 		if err := ctx.Err(); err != nil {
@@ -88,7 +97,7 @@ func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
 			continue
 		}
 		for _, v := range r.validators {
-			if err := v.Validate(&row); err != nil {
+			if err := v.Validate(validatorArg(&row)); err != nil {
 				res.addError(rowNum, cells, err.Error())
 				if r.failFast {
 					return out, res, err
@@ -99,11 +108,22 @@ func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
 		out = append(out, row)
 	nextRow:
 	}
+	if err := ctx.Err(); err != nil {
+		return out, res, err
+	}
+	res.markComplete()
 
 	return out, res, nil
 }
 
 // Each invokes fn for each successfully bound and validated row.
+//
+// Each is not streaming input: it loads the whole sheet with GetRows, builds the
+// job list, then dispatches callbacks. Concurrency limits only in-flight tasks;
+// memory grows with sheet size. Callback errors are recorded in Result unless
+// FailFast is enabled. A nil fn skips callbacks while still binding/validating rows.
+// After the workers finish, Each returns the errgroup Wait error first and then
+// checks the parent context so cancellation from the final callback is reported.
 func (r *ReadBuilder[T]) Each(ctx context.Context, fn func(Context, T) error, opts ...EachOption) (*Result, error) {
 	cfg := applyReadOptions(opts)
 	cfg.concurrency = resolveConcurrency(cfg, r.concurrency)
@@ -186,7 +206,7 @@ func (r *ReadBuilder[T]) Each(ctx context.Context, fn func(Context, T) error, op
 				return nil
 			}
 			for _, v := range r.validators {
-				if err := v.Validate(&row); err != nil {
+				if err := v.Validate(validatorArg(&row)); err != nil {
 					mu.Lock()
 					res.addError(j.rowNum, j.cells, err.Error())
 					mu.Unlock()
@@ -216,12 +236,30 @@ func (r *ReadBuilder[T]) Each(ctx context.Context, fn func(Context, T) error, op
 	if err := eg.Wait(); err != nil {
 		return res, err
 	}
+	// errgroup cancels its derived context when Wait returns, so check the parent
+	// context to report cancellation triggered by the final callback.
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	res.markComplete()
 
 	return res, nil
 }
 
 // EachMap maps each row to M before invoking the callback.
+// Nil r, mapFn or fn return an error before any work starts. It reuses Each's
+// completion, cancellation and FailFast semantics.
 func EachMap[T, M any](r *ReadBuilder[T], ctx context.Context, mapFn func(T) (M, error), fn func(Context, M) error, opts ...EachOption) (*Result, error) {
+	if r == nil {
+		return nil, fmt.Errorf("eachmap: nil read builder")
+	}
+	if mapFn == nil {
+		return nil, fmt.Errorf("eachmap: nil mapper")
+	}
+	if fn == nil {
+		return nil, fmt.Errorf("eachmap: nil callback")
+	}
+
 	return r.Each(ctx, func(c Context, row T) error {
 		mapped, err := mapFn(row)
 		if err != nil {
@@ -230,6 +268,17 @@ func EachMap[T, M any](r *ReadBuilder[T], ctx context.Context, mapFn func(T) (M,
 
 		return fn(c, mapped)
 	}, opts...)
+}
+
+// validatorArg returns *Row for both T=Row and T=*Row while keeping the pointer
+// backed by the original row variable so validator mutations are visible.
+func validatorArg[T any](row *T) any {
+	v := reflect.ValueOf(row).Elem()
+	if v.Kind() == reflect.Ptr {
+		return v.Interface()
+	}
+
+	return row
 }
 
 func (r *ReadBuilder[T]) schemaForRead() (schema.Schema, error) {

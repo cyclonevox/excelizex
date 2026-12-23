@@ -2,7 +2,6 @@ package excelizex
 
 import (
 	"fmt"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +32,46 @@ type cascadeSpec struct {
 	tree   map[string][]string
 }
 
+type resolvedDropdown struct {
+	header  string
+	colIdx  int
+	colName string
+	options []string
+}
+
+type cascadeEntry struct {
+	parentValue string
+	name        string
+	options     []string
+	treeCol     int
+}
+
+type resolvedCascade struct {
+	group        int
+	child        string
+	parent       string
+	parentColIdx int
+	childColIdx  int
+	parentCol    string
+	childCol     string
+	entries      []cascadeEntry
+}
+
+type writePlan struct {
+	sc            schema.Schema
+	lyt           layout.Layout
+	extra         []string
+	headers       []string
+	noticeText    string
+	exportedRows  [][]string
+	dropdowns     []resolvedDropdown
+	cascades      []resolvedCascade
+	optionsSheet  companionPlan
+	treeSheet     companionPlan
+	optionsNeeded bool
+	treeNeeded    bool
+}
+
 // WriteBuilder configures and executes a typed write pipeline.
 type WriteBuilder[T any] struct {
 	sheet           *Sheet
@@ -46,7 +85,9 @@ type WriteBuilder[T any] struct {
 	protectPassword string
 }
 
-// Rows sets data rows to write under the layout.
+// Rows appends data rows to the write builder. Calling Rows again keeps earlier
+// rows; Apply rebuilds the target sheet with all accumulated rows. Create a new
+// builder to replace a batch instead of appending.
 func (w *WriteBuilder[T]) Rows(rows ...T) *WriteBuilder[T] {
 	w.rows = append(w.rows, rows...)
 
@@ -61,6 +102,8 @@ func (w *WriteBuilder[T]) Template() *WriteBuilder[T] {
 }
 
 // Dropdown sets single-level validation options for a logical header name.
+// Unknown headers, empty options and duplicate dropdowns are rejected before
+// the target sheet is modified.
 func (w *WriteBuilder[T]) Dropdown(header string, options []string) *WriteBuilder[T] {
 	if header == "" {
 		return w
@@ -71,10 +114,13 @@ func (w *WriteBuilder[T]) Dropdown(header string, options []string) *WriteBuilde
 	return w
 }
 
-// Extend sets extra column headers for a map[string]string field tagged excel:",extend".
-// Column order follows this list. Stream writes require Extend when extra columns are needed
-// (the callback cannot be scanned ahead of time). Without Extend, Rows() uses a sorted union
-// of keys found on the data rows.
+// Extend sets extra column headers for a map[string]string field tagged excel:",extend"
+// (named string-keyed string map types are also supported). Column order follows this
+// list. Stream writes require Extend when extra columns are needed (the callback cannot
+// be scanned ahead of time). Without Extend, Rows() uses a sorted union of keys found on
+// the data rows. Explicit and inferred headers share validation: blank headers,
+// leading/trailing whitespace, duplicates and collisions with schema columns fail
+// before the target sheet is modified.
 func (w *WriteBuilder[T]) Extend(headers ...string) *WriteBuilder[T] {
 	w.extraHeaders = append(w.extraHeaders, headers...)
 	w.extraSet = true
@@ -84,6 +130,9 @@ func (w *WriteBuilder[T]) Extend(headers ...string) *WriteBuilder[T] {
 
 // Stream writes rows from src via excelize StreamWriter. Do not call other methods on the
 // same Workbook from yield (Apply holds the workbook lock). Cannot be combined with Rows or Template.
+// The source is consumed once. Without an explicit WithNotice, the first row's notice field
+// supplies the notice text (full inline field path; nil inline pointers count as empty); an
+// empty stream still writes headers.
 func (w *WriteBuilder[T]) Stream(src func(yield func(T) error) error) *WriteBuilder[T] {
 	w.streamFn = src
 
@@ -91,8 +140,13 @@ func (w *WriteBuilder[T]) Stream(src func(yield func(T) error) error) *WriteBuil
 }
 
 // Cascade adds a dependent dropdown: child options depend on the parent cell via INDIRECT
-// named ranges. Parent values must be valid Excel defined names (no spaces). If the parent
-// column has no Dropdown yet, one is added from the map keys (sorted).
+// named ranges. Parent values must be valid Excel defined names (no spaces). Each cascade
+// group gets independent stable defined names generated together with the INDIRECT formula.
+// Name conflicts are checked case-insensitively within the target sheet scope (names local
+// to other sheets are isolated) and against names generated in the same Apply. Only root
+// columns without an explicit Dropdown receive an automatic list validation; each column
+// gets one validation. Columns, options, name legality and existing-name conflicts are
+// validated before the target sheet is modified.
 func (w *WriteBuilder[T]) Cascade(child, parent string, tree map[string][]string) *WriteBuilder[T] {
 	if child == "" || parent == "" {
 		return w
@@ -115,7 +169,12 @@ func (w *WriteBuilder[T]) Protect(password string) *WriteBuilder[T] {
 
 // Apply rebuilds the sheet content (template and/or rows).
 // It replaces the target sheet: previous data rows, notice text, data validations,
-// and companion options sheets from earlier Apply calls are cleared first.
+// and owned companion options/tree sheets from earlier Apply calls are cleared first.
+// Rows appends to the builder's row list; reusing a builder across Apply calls
+// writes the accumulated rows again. Create a new builder to replace a batch.
+// Predictable configuration conflicts (headers, dropdown/cascade definitions,
+// companion sheet ownership, defined names) are rejected before the target sheet
+// is modified.
 func (w *WriteBuilder[T]) Apply() error {
 	w.sheet.wb.mu.Lock()
 	defer w.sheet.wb.mu.Unlock()
@@ -129,22 +188,10 @@ func (w *WriteBuilder[T]) Apply() error {
 		return fmt.Errorf("write: Template and Stream cannot be used together")
 	}
 
-	sc, err := w.schemaForWrite()
+	plan, err := w.buildPlan()
 	if err != nil {
 		return err
 	}
-	lyt := w.sheet.layout
-	if lyt == nil {
-		lyt = layout.NoticeHeaderData{}
-	}
-	extra, err := w.resolveExtraHeaders(sc)
-	if err != nil {
-		return err
-	}
-	if err := w.validateCascades(); err != nil {
-		return err
-	}
-	headers := writeHeadersList(sc, extra)
 
 	if err := ensureSheet(w.sheet.wb, w.sheet.name); err != nil {
 		return err
@@ -152,62 +199,115 @@ func (w *WriteBuilder[T]) Apply() error {
 	if err := cleanupDefaultSheet(w.sheet.wb, w.sheet.name); err != nil {
 		return err
 	}
-	keepOptions := len(w.dropdowns) > 0 || len(w.cascades) > 0
-	if err := resetSheetForApply(w.sheet.wb, w.sheet.name, keepOptions); err != nil {
-		return err
-	}
-	if err := resetTreeSheet(w.sheet.wb, w.sheet.name, len(w.cascades) > 0); err != nil {
+	if err := resetForApply(w.sheet.wb, w.sheet.name, plan); err != nil {
 		return err
 	}
 
 	if w.streamFn != nil {
-		return w.applyStream(sc, lyt, extra, headers)
+		return w.applyStream(plan)
 	}
 
-	return w.applyCells(sc, lyt, extra, headers)
+	return w.applyCells(plan)
 }
 
-func (w *WriteBuilder[T]) applyCells(sc schema.Schema, lyt layout.Layout, extra, headers []string) error {
-	noticeText := w.sheet.notice
-	if noticeText == "" && len(w.rows) > 0 {
-		var err error
-		noticeText, err = noticeFromRow(sc, w.rows[0])
-		if err != nil {
-			return fmt.Errorf("write: notice: %w", err)
+func (w *WriteBuilder[T]) buildPlan() (*writePlan, error) {
+	sc, err := w.schemaForWrite()
+	if err != nil {
+		return nil, err
+	}
+	lyt := w.sheet.layout
+	if lyt == nil {
+		lyt = layout.NoticeHeaderData{}
+	}
+	extra, err := w.resolveExtraHeaders(sc)
+	if err != nil {
+		return nil, err
+	}
+	plan := &writePlan{
+		sc:      sc,
+		lyt:     lyt,
+		extra:   extra,
+		headers: writeHeadersList(sc, extra),
+	}
+	if w.streamFn == nil {
+		noticeText := w.sheet.notice
+		if noticeText == "" && len(w.rows) > 0 {
+			noticeText, err = noticeFromRow(sc, w.rows[0])
+			if err != nil {
+				return nil, fmt.Errorf("write: notice: %w", err)
+			}
 		}
+		plan.noticeText = noticeText
+		if !w.templateOnly && len(w.rows) > 0 {
+			plan.exportedRows = make([][]string, len(w.rows))
+			for i, row := range w.rows {
+				cells, err := bind.ExportRow(sc, row, extra...)
+				if err != nil {
+					return nil, fmt.Errorf("write: row %d: %w", i+1, err)
+				}
+				plan.exportedRows[i] = cells
+			}
+		}
+	} else {
+		plan.noticeText = w.sheet.notice
+	}
+	names := w.sheet.wb.f.GetDefinedName()
+	if err := w.resolveValidationPlan(plan, names); err != nil {
+		return nil, err
+	}
+	plan.optionsNeeded = len(plan.dropdowns) > 0
+	plan.treeNeeded = len(plan.cascades) > 0
+	if plan.optionsSheet, err = planCompanion(w.sheet.wb, w.sheet.name, optionsSheetSuffix, "opts", plan.optionsNeeded); err != nil {
+		return nil, err
+	}
+	if plan.treeSheet, err = planCompanion(w.sheet.wb, w.sheet.name, treeSheetSuffix, "tree", plan.treeNeeded); err != nil {
+		return nil, err
 	}
 
-	if err := writeNotice(w.sheet.wb, w.sheet.name, lyt, noticeText); err != nil {
+	return plan, nil
+}
+
+func (w *WriteBuilder[T]) applyCells(plan *writePlan) error {
+	wb := w.sheet.wb
+	sheet := w.sheet.name
+	if err := writeNotice(wb, sheet, plan.lyt, plan.noticeText); err != nil {
 		return err
 	}
-	if err := writeHeaders(w.sheet.wb, w.sheet.name, lyt, headers); err != nil {
+	if err := writeHeaders(wb, sheet, plan.lyt, plan.headers); err != nil {
 		return err
 	}
-	headerStart, _ := lyt.HeaderRows()
-	if err := applyHeaderMerges(w.sheet.wb, w.sheet.name, lyt, headerStart, len(headers), nil); err != nil {
+	headerStart, _ := plan.lyt.HeaderRows()
+	if err := applyHeaderMerges(wb, sheet, plan.lyt, headerStart, len(plan.headers), nil); err != nil {
 		return err
 	}
 
 	dataCount := 0
-	if !w.templateOnly && len(w.rows) > 0 {
-		var err error
-		dataCount, err = writeDataRows(w.sheet.wb, w.sheet.name, lyt, sc, w.rows, extra)
-		if err != nil {
-			return err
+	if !w.templateOnly && len(plan.exportedRows) > 0 {
+		dataStart := plan.lyt.DataStartRow()
+		for i, rowCells := range plan.exportedRows {
+			addr, err := excelize.JoinCellName("A", dataStart+i)
+			if err != nil {
+				return err
+			}
+			cells := rowCells
+			if err := wb.f.SetSheetRow(sheet, addr, &cells); err != nil {
+				return fmt.Errorf("write: set row: %w", err)
+			}
 		}
+		dataCount = len(plan.exportedRows)
 	}
 
-	if err := applyStyles(w.sheet.wb, w.sheet.name, lyt, sc, dataCount); err != nil {
+	if err := applyStyles(wb, sheet, plan.lyt, plan.sc, dataCount); err != nil {
 		return err
 	}
-	if err := applyDropdowns(w.sheet.wb, w.sheet.name, lyt, headers, w.dropdownsForApply()); err != nil {
+	if err := applyDropdowns(wb, sheet, plan.lyt, plan.dropdowns); err != nil {
 		return err
 	}
-	if err := applyCascades(w.sheet.wb, w.sheet.name, lyt, headers, w.cascades); err != nil {
+	if err := applyCascades(wb, sheet, plan.lyt, plan.cascades); err != nil {
 		return err
 	}
 	if w.protectPassword != "" {
-		if err := protectSheet(w.sheet.wb.f, w.sheet.name, w.protectPassword); err != nil {
+		if err := protectSheet(wb.f, sheet, w.protectPassword); err != nil {
 			return fmt.Errorf("write: protect sheet: %w", err)
 		}
 	}
@@ -263,7 +363,7 @@ func cleanupDefaultSheet(wb *Workbook, name string) error {
 	return wb.f.DeleteSheet("Sheet1")
 }
 
-func resetSheetForApply(wb *Workbook, sheet string, keepOptionsSheet bool) error {
+func resetForApply(wb *Workbook, sheet string, plan *writePlan) error {
 	_ = wb.f.UnprotectSheet(sheet)
 	if err := wb.f.DeleteDataValidation(sheet); err != nil {
 		return fmt.Errorf("write: clear validations: %w", err)
@@ -271,42 +371,54 @@ func resetSheetForApply(wb *Workbook, sheet string, keepOptionsSheet bool) error
 	if err := clearSheetRows(wb, sheet); err != nil {
 		return err
 	}
-
-	return resetOptionsSheet(wb, sheet, keepOptionsSheet)
-}
-
-func resetTreeSheet(wb *Workbook, sheet string, keep bool) error {
-	name := treeSheetName(sheet)
-	if err := clearTreeDefinedNames(wb, sheet, name); err != nil {
+	if err := deleteOwnedCascadeNames(wb, sheet); err != nil {
 		return err
 	}
-	idx, err := wb.f.GetSheetIndex(name)
-	if err != nil {
-		return fmt.Errorf("write: tree sheet index: %w", err)
+	if err := reconcileCompanion(wb, sheet, &plan.optionsSheet, plan.optionsNeeded); err != nil {
+		return err
 	}
-	if idx == -1 {
-		return nil
-	}
-	if !keep {
-		return wb.f.DeleteSheet(name)
+	if err := reconcileCompanion(wb, sheet, &plan.treeSheet, plan.treeNeeded); err != nil {
+		return err
 	}
 
-	return clearSheetRows(wb, name)
+	return nil
 }
 
-func clearTreeDefinedNames(wb *Workbook, dataSheet, treeSheet string) error {
-	needle := quoteSheetForFormula(treeSheet)
+func deleteOwnedCascadeNames(wb *Workbook, target string) error {
 	for _, dn := range wb.f.GetDefinedName() {
-		if !strings.Contains(dn.RefersTo, needle) {
-			continue
-		}
-		if dn.Scope != dataSheet && dn.Scope != "Workbook" {
+		if !isOwnedCascadeName(dn, target) {
 			continue
 		}
 		if err := wb.f.DeleteDefinedName(&excelize.DefinedName{Name: dn.Name, Scope: dn.Scope}); err != nil {
 			return fmt.Errorf("write: delete defined name %q: %w", dn.Name, err)
 		}
 	}
+
+	return nil
+}
+
+func reconcileCompanion(wb *Workbook, target string, p *companionPlan, needed bool) error {
+	if !needed {
+		if p.owned && p.exists {
+			if err := wb.f.DeleteSheet(p.sheet); err != nil {
+				return fmt.Errorf("write: delete companion sheet %q: %w", p.sheet, err)
+			}
+		}
+
+		return nil
+	}
+	if !p.exists {
+		if _, err := wb.f.NewSheet(p.sheet); err != nil {
+			return fmt.Errorf("write: companion sheet %q: %w", p.sheet, err)
+		}
+	} else if err := clearSheetRows(wb, p.sheet); err != nil {
+		return err
+	}
+	codeName := sheetCodeName(p.kind, target)
+	if err := wb.f.SetSheetProps(p.sheet, &excelize.SheetPropsOptions{CodeName: &codeName}); err != nil {
+		return fmt.Errorf("write: companion sheet owner: %w", err)
+	}
+	p.owned = true
 
 	return nil
 }
@@ -323,22 +435,6 @@ func clearSheetRows(wb *Workbook, sheet string) error {
 	}
 
 	return nil
-}
-
-func resetOptionsSheet(wb *Workbook, sheet string, keep bool) error {
-	name := optionsSheetName(sheet)
-	idx, err := wb.f.GetSheetIndex(name)
-	if err != nil {
-		return fmt.Errorf("write: options sheet index: %w", err)
-	}
-	if idx == -1 {
-		return nil
-	}
-	if !keep {
-		return wb.f.DeleteSheet(name)
-	}
-
-	return clearSheetRows(wb, name)
 }
 
 func sheetRowsEmpty(rows [][]string) bool {
@@ -383,18 +479,11 @@ func noticeFromRow[T any](sc schema.Schema, row T) (string, error) {
 	if sc.Notice == "" {
 		return "", nil
 	}
-	v := reflect.ValueOf(row)
-	for v.Kind() == reflect.Ptr {
-		if v.IsNil() {
-			return "", nil
-		}
-		v = v.Elem()
+	f, found, err := bind.LookupFieldReadOnly(row, sc.Notice)
+	if err != nil {
+		return "", err
 	}
-	if v.Kind() != reflect.Struct {
-		return "", nil
-	}
-	f := v.FieldByName(sc.Notice)
-	if !f.IsValid() {
+	if !found {
 		return "", nil
 	}
 
@@ -448,25 +537,6 @@ func writeHeaders(wb *Workbook, sheet string, lyt layout.Layout, headers []strin
 	return nil
 }
 
-func writeDataRows[T any](wb *Workbook, sheet string, lyt layout.Layout, sc schema.Schema, rows []T, extra []string) (int, error) {
-	dataStart := lyt.DataStartRow()
-	for i, row := range rows {
-		cells, err := bind.ExportRow(sc, row, extra...)
-		if err != nil {
-			return i, fmt.Errorf("write: row %d: %w", i+1, err)
-		}
-		addr, err := excelize.JoinCellName("A", dataStart+i)
-		if err != nil {
-			return i, err
-		}
-		if err := wb.f.SetSheetRow(sheet, addr, &cells); err != nil {
-			return i, fmt.Errorf("write: set row: %w", err)
-		}
-	}
-
-	return len(rows), nil
-}
-
 func applyStyles(wb *Workbook, sheet string, lyt layout.Layout, sc schema.Schema, dataRows int) error {
 	if wb.styles == nil {
 		return nil
@@ -509,33 +579,13 @@ func applyStyles(wb *Workbook, sheet string, lyt layout.Layout, sc schema.Schema
 	return nil
 }
 
-func applyDropdowns(wb *Workbook, sheet string, lyt layout.Layout, headers []string, specs []dropdownSpec) error {
+func applyDropdowns(wb *Workbook, sheet string, lyt layout.Layout, specs []resolvedDropdown) error {
 	if len(specs) == 0 {
 		return nil
 	}
 	optionsSheet := optionsSheetName(sheet)
-	idx, err := wb.f.GetSheetIndex(optionsSheet)
-	if err != nil {
-		return fmt.Errorf("write: options sheet index: %w", err)
-	}
-	if idx == -1 {
-		if _, err := wb.f.NewSheet(optionsSheet); err != nil {
-			return fmt.Errorf("write: options sheet: %w", err)
-		}
-	}
 	dataStart := lyt.DataStartRow()
 	for i, spec := range specs {
-		if len(spec.options) == 0 {
-			return fmt.Errorf("write: dropdown %q: empty options", spec.header)
-		}
-		colIdx := columnIndex(headers, spec.header)
-		if colIdx < 0 {
-			return fmt.Errorf("write: dropdown: unknown header %q", spec.header)
-		}
-		colName, err := excelize.ColumnNumberToName(colIdx + 1)
-		if err != nil {
-			return err
-		}
 		rowVals := make([]any, len(spec.options))
 		for j, o := range spec.options {
 			rowVals[j] = o
@@ -553,7 +603,7 @@ func applyDropdowns(wb *Workbook, sheet string, lyt layout.Layout, headers []str
 		}
 		formula := fmt.Sprintf("%s!$A$%d:$%s$%d", quoteSheetForFormula(optionsSheet), i+1, endCol, i+1)
 		dv := excelize.NewDataValidation(true)
-		dv.Sqref = fmt.Sprintf("%s%d:%s1048576", colName, dataStart, colName)
+		dv.Sqref = fmt.Sprintf("%s%d:%s1048576", spec.colName, dataStart, spec.colName)
 		dv.SetSqrefDropList(formula)
 		dv.ShowInputMessage = true
 		dv.ShowErrorMessage = true
@@ -607,11 +657,8 @@ func (w *WriteBuilder[T]) resolveExtraHeaders(sc schema.Schema) ([]string, error
 	return collectExtendHeaders(sc, w.rows)
 }
 
-func (w *WriteBuilder[T]) validateCascades() error {
-	if len(w.cascades) == 0 {
-		return nil
-	}
-	child := make(map[string]struct{}, len(w.cascades))
+func (w *WriteBuilder[T]) resolveValidationPlan(plan *writePlan, names []excelize.DefinedName) error {
+	childSet := make(map[string]struct{}, len(w.cascades))
 	for _, c := range w.cascades {
 		if c.child == "" || c.parent == "" {
 			return fmt.Errorf("write: cascade: empty header")
@@ -619,18 +666,146 @@ func (w *WriteBuilder[T]) validateCascades() error {
 		if c.child == c.parent {
 			return fmt.Errorf("write: cascade: child and parent are both %q", c.child)
 		}
-		if _, dup := child[c.child]; dup {
+		if _, dup := childSet[c.child]; dup {
 			return fmt.Errorf("write: cascade: duplicate child header %q", c.child)
 		}
-		child[c.child] = struct{}{}
+		childSet[c.child] = struct{}{}
 		if len(c.tree) == 0 {
 			return fmt.Errorf("write: cascade %q: empty tree", c.child)
 		}
 	}
+	explicit := make(map[string]struct{}, len(w.dropdowns))
 	for _, d := range w.dropdowns {
-		if _, ok := child[d.header]; ok {
+		if _, isChild := childSet[d.header]; isChild {
 			return fmt.Errorf("write: cascade child %q cannot also have Dropdown", d.header)
 		}
+		if _, dup := explicit[d.header]; dup {
+			return fmt.Errorf("write: duplicate dropdown for header %q", d.header)
+		}
+		colIdx := columnIndex(plan.headers, d.header)
+		if colIdx < 0 {
+			return fmt.Errorf("write: dropdown: unknown header %q", d.header)
+		}
+		if len(d.options) == 0 {
+			return fmt.Errorf("write: dropdown %q: empty options", d.header)
+		}
+		colName, err := excelize.ColumnNumberToName(colIdx + 1)
+		if err != nil {
+			return err
+		}
+		explicit[d.header] = struct{}{}
+		plan.dropdowns = append(plan.dropdowns, resolvedDropdown{
+			header:  d.header,
+			colIdx:  colIdx,
+			colName: colName,
+			options: append([]string(nil), d.options...),
+		})
+	}
+
+	batchNames := make(map[string]string)
+	for gi, c := range w.cascades {
+		parentIdx := columnIndex(plan.headers, c.parent)
+		if parentIdx < 0 {
+			return fmt.Errorf("write: cascade: unknown parent header %q", c.parent)
+		}
+		childIdx := columnIndex(plan.headers, c.child)
+		if childIdx < 0 {
+			return fmt.Errorf("write: cascade: unknown child header %q", c.child)
+		}
+		parentCol, err := excelize.ColumnNumberToName(parentIdx + 1)
+		if err != nil {
+			return err
+		}
+		childCol, err := excelize.ColumnNumberToName(childIdx + 1)
+		if err != nil {
+			return err
+		}
+		keys := make([]string, 0, len(c.tree))
+		for k := range c.tree {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		rc := resolvedCascade{
+			group:        gi,
+			child:        c.child,
+			parent:       c.parent,
+			parentColIdx: parentIdx,
+			childColIdx:  childIdx,
+			parentCol:    parentCol,
+			childCol:     childCol,
+		}
+		for _, parentVal := range keys {
+			if parentVal == "" {
+				return fmt.Errorf("write: cascade %q: empty parent value", c.parent)
+			}
+			if !isValidDefinedName(parentVal) {
+				return fmt.Errorf("write: cascade %q: invalid parent value %q (must be a valid Excel defined name)", c.parent, parentVal)
+			}
+			children := c.tree[parentVal]
+			if len(children) == 0 {
+				return fmt.Errorf("write: cascade %q: no options for %q", c.child, parentVal)
+			}
+			for _, child := range children {
+				if strings.TrimSpace(child) == "" {
+					return fmt.Errorf("write: cascade %q: empty option for %q", c.child, parentVal)
+				}
+			}
+			name := cascadeNameFor(gi, parentVal)
+			if !isValidDefinedName(name) {
+				return fmt.Errorf("write: cascade %q: generated defined name %q is invalid", c.child, name)
+			}
+			if err := checkCascadeNameConflict(names, name, w.sheet.name, batchNames); err != nil {
+				return err
+			}
+			rc.entries = append(rc.entries, cascadeEntry{
+				parentValue: parentVal,
+				name:        name,
+				options:     append([]string(nil), children...),
+			})
+		}
+		plan.cascades = append(plan.cascades, rc)
+	}
+	treeCol := 1
+	for i := range plan.cascades {
+		for j := range plan.cascades[i].entries {
+			plan.cascades[i].entries[j].treeCol = treeCol
+			treeCol++
+		}
+	}
+	for _, c := range w.cascades {
+		if _, isChild := childSet[c.parent]; isChild {
+			continue
+		}
+		if _, ok := explicit[c.parent]; ok {
+			continue
+		}
+		already := false
+		for _, d := range plan.dropdowns {
+			if d.header == c.parent {
+				already = true
+				break
+			}
+		}
+		if already {
+			continue
+		}
+		colIdx := columnIndex(plan.headers, c.parent)
+		colName, err := excelize.ColumnNumberToName(colIdx + 1)
+		if err != nil {
+			return err
+		}
+		keys := make([]string, 0, len(c.tree))
+		for k := range c.tree {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		explicit[c.parent] = struct{}{}
+		plan.dropdowns = append(plan.dropdowns, resolvedDropdown{
+			header:  c.parent,
+			colIdx:  colIdx,
+			colName: colName,
+			options: keys,
+		})
 	}
 
 	return nil
@@ -641,6 +816,9 @@ func validateExtraHeaders(sc schema.Schema, extra []string) error {
 	for _, h := range extra {
 		if strings.TrimSpace(h) == "" {
 			return fmt.Errorf("write: empty extend header")
+		}
+		if strings.TrimSpace(h) != h {
+			return fmt.Errorf("write: extend header %q has leading or trailing whitespace", h)
 		}
 		if _, ok := sc.ColumnByHeader(h); ok {
 			return fmt.Errorf("write: extend header %q collides with schema column", h)
@@ -664,9 +842,6 @@ func collectExtendHeaders[T any](sc schema.Schema, rows []T) ([]string, error) {
 		}
 		keys := make([]string, 0, len(m))
 		for k := range m {
-			if strings.TrimSpace(k) == "" {
-				continue
-			}
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
@@ -674,37 +849,15 @@ func collectExtendHeaders[T any](sc schema.Schema, rows []T) ([]string, error) {
 			if _, ok := seen[k]; ok {
 				continue
 			}
-			if _, inSchema := sc.ColumnByHeader(k); inSchema {
-				return nil, fmt.Errorf("write: extend header %q collides with schema column", k)
-			}
 			seen[k] = struct{}{}
 			out = append(out, k)
 		}
 	}
+	if err := validateExtraHeaders(sc, out); err != nil {
+		return nil, err
+	}
 
 	return out, nil
-}
-
-func (w *WriteBuilder[T]) dropdownsForApply() []dropdownSpec {
-	out := append([]dropdownSpec(nil), w.dropdowns...)
-	have := make(map[string]struct{}, len(out))
-	for _, d := range out {
-		have[d.header] = struct{}{}
-	}
-	for _, c := range w.cascades {
-		if _, ok := have[c.parent]; ok {
-			continue
-		}
-		keys := make([]string, 0, len(c.tree))
-		for k := range c.tree {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		out = append(out, dropdownSpec{header: c.parent, options: keys})
-		have[c.parent] = struct{}{}
-	}
-
-	return out
 }
 
 func applyHeaderMerges(wb *Workbook, sheet string, lyt layout.Layout, headerStart, nCols int, sw *excelize.StreamWriter) error {

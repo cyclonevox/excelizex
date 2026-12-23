@@ -125,14 +125,34 @@ func bindValue(dst reflect.Value, m Mapping, cells []string, catchAll ExcelField
 	if err != nil {
 		return err
 	}
-	ext := make(map[string]string, len(m.Extra))
-	for _, e := range m.Extra {
-		ext[e.Column.Header] = cellAt(cells, e.ColIndex)
+	for field.Kind() == reflect.Ptr {
+		if field.IsNil() {
+			if !field.CanSet() {
+				return fmt.Errorf("bind: cannot set extend field %s", m.ExtendField)
+			}
+			field.Set(reflect.New(field.Type().Elem()))
+		}
+		field = field.Elem()
+	}
+	if field.Kind() != reflect.Map || field.Type().Key().Kind() != reflect.String || field.Type().Elem().Kind() != reflect.String {
+		return fmt.Errorf("bind: extend field %s is not map[string]string", m.ExtendField)
 	}
 	if !field.CanSet() {
 		return fmt.Errorf("bind: cannot set extend field %s", m.ExtendField)
 	}
-	field.Set(reflect.ValueOf(ext))
+	ext := reflect.MakeMapWithSize(field.Type(), len(m.Extra))
+	for _, e := range m.Extra {
+		k := reflect.ValueOf(e.Column.Header)
+		if k.Type() != field.Type().Key() {
+			k = k.Convert(field.Type().Key())
+		}
+		v := reflect.ValueOf(cellAt(cells, e.ColIndex))
+		if v.Type() != field.Type().Elem() {
+			v = v.Convert(field.Type().Elem())
+		}
+		ext.SetMapIndex(k, v)
+	}
+	field.Set(ext)
 
 	return nil
 }

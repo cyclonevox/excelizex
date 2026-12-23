@@ -7,7 +7,9 @@ import (
 
 // Column describes one logical Excel column derived from struct tags.
 type Column struct {
-	Header     string
+	Header string
+	// FieldPath is the full Go field path, including named and anonymous inline
+	// embedding segments (for example "Addr.City" or "Left.Code").
 	FieldPath  string
 	Validate   string
 	Style      []string
@@ -17,7 +19,9 @@ type Column struct {
 // Schema is the logical column model; it does not know physical header rows.
 type Schema struct {
 	Columns []Column
-	Notice  string
+	// Notice is the full field path of the field tagged excel:"notice", including
+	// inline embedding segments (for example "Notice" or "Meta.Note").
+	Notice string
 	// ExtendField is the FieldPath of a map[string]string tagged excel:",extend"
 	// (or excel:"extend"). Extra sheet columns bind into that map; it is not itself a column.
 	ExtendField string

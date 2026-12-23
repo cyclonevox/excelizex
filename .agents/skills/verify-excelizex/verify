@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+skill=$(cd "$(dirname "$0")" && pwd -P)
+cd "$skill/../../.."
+export GOWORK=off GOFLAGS=-mod=readonly
+unset EXCELIZEX_REWRITE_FIXTURES
+
+usage() {
+    echo "Usage: $0 [doctor|all|roundtrip|binding|repair|sheets|concurrency]"
+}
+
+doctor() {
+    go version
+    if [[ $(go env GOMOD) != "$PWD/go.mod" ]] || ! grep -Fqx 'module github.com/cyclonevox/excelizex' go.mod; then
+        echo "Expected the Excelizex Go module at $PWD" >&2
+        return 1
+    fi
+    for file in e2e/testdata/{students_notice_ok,students_notice_partial_fail,students_notice_fixed,scores_header}.xlsx; do
+        if [[ ! -s "$file" ]]; then
+            echo "Missing fixture: $file" >&2
+            return 1
+        fi
+    done
+    echo "Module: $PWD"
+    echo "CGO_ENABLED=$(go env CGO_ENABLED) CC=$(go env CC)"
+    echo "Doctor OK"
+}
+
+# Keep the required cases explicit. Go exits successfully even for an empty -run.
+cases_for() {
+    case "$1" in
+        roundtrip) cases=(
+            TestTemplateDistributeFillRead TestHeaderDataExportReimport TestBuilderReuseAppendsRows
+            TestDynamicSubjectColumnsRoundTrip TestStreamExportThenReimport TestGroupedHeaderImport
+            TestExtendHeaderValidationBeforeMutation TestExtendHeaderValidRoundTrips
+            TestStreamNoticeBehavior TestNoticeInlinePaths TestScoresPipeline TestReadmeFlowsRoundTrip
+            TestWriteStyleApplied TestResolveCacheKeyPreservesBoundariesAndOrder TestRegisterInvalidatesOnlyActualMembers
+        ) ;;
+        binding) cases=(
+            TestParseEmbeddedFieldPaths TestParseNoticeFullPath TestEmbeddedFieldBinding
+            TestBindEmbeddedHookPriority TestAnonymousPointerEmbedImportAndExport
+            TestNilInlinePointerExportReadOnly TestFromPointerReceiverMarshalText TestPointerReceiverMarshalTextWrite
+            TestNamedExtendMap TestNamedMapPointerExtendBindExport TestValidatorGetsRowPointer
+            TestTimeLayoutRoundTrip TestTimeAndBoolFieldsRoundTrip TestReorderedHeadersWithExtraColumn
+            TestInlineAddressWriteRead TestMissingColumnAndBadType
+        ) ;;
+        repair) cases=(
+            TestEnrollmentPipeline TestPartialFailRewriteAndReimport TestFailFastImport
+            TestWriteErrorsGroupedPreservesHeadersAndMerges TestWriteErrorsUpdatesExistingMiddleErrorColumn
+            TestWriteErrorsShortRow TestWriteErrorsRefusesIncompleteScan TestErrorsDeepCopy
+            TestWriteErrorsOrdersConcurrentFailuresByRow
+        ) ;;
+        sheets) cases=(
+            TestOpenWriteNewSheetKeepsBusinessSheet1 TestApplyPreservesUnownedCompanionSheets
+            TestCascadeRejectsUnownedCompanionSheetBeforeMutation TestDropdownRejectsUnownedOptionsSheetBeforeMutation
+            TestLongSheetNameCompanionCollision TestOwnedCompanionLifecycleAcrossReopen
+            TestCascadeOneValidationPerColumn TestCascadeExplicitRootDropdownWins TestCascadeDuplicateParentValues
+            TestCascadePreflightDoesNotMutate TestCascadeNameScopedPerSheet TestCascadeCleanupChecksScopeNameAndOwner
+            TestCascadeCaseInsensitiveConflicts TestCascadeCodeNameLegalAndReopenCleanup
+        ) ;;
+        concurrency) cases=(
+            TestConcurrentBatchImport TestConcurrentEachAndSave TestCancelImportDuringCollect
+            TestCancelImportDuringEach TestEachContextSemantics TestEachMapNilArguments
+            TestEachMap TestConcurrencyOptionOverridesSetConcurrency TestEachDefaultConcurrencyIsOne
+            TestResourceDisciplineOpenPath TestClosedWorkbookOperations
+        ) ;;
+    esac
+}
+
+run() {
+    local step=$1 rc=0
+    shift
+    local log="$EXCELIZEX_RUN/$step.log"
+    printf 'Running %s\n' "$step"
+    printf '%q ' "$@" > "$log"
+    printf '\n' >> "$log"
+    "$@" >> "$log" 2>&1 || rc=$?
+    printf '\nexit=%d\n' "$rc" >> "$log"
+    if ((rc)); then
+        tail -n 40 "$log" >&2
+        return "$rc"
+    fi
+}
+
+require_pass() {
+    local log=$1 name
+    shift
+    for name in "$@"; do
+        if ! grep -q "^--- PASS: $name " "$EXCELIZEX_RUN/$log.log"; then
+            echo "Missing PASS for $name in $log.log" | tee -a "$EXCELIZEX_RUN/$log.log" >&2
+            return 1
+        fi
+    done
+    if grep -E '^[[:space:]]*--- SKIP:' "$EXCELIZEX_RUN/$log.log" >&2; then
+        echo "Skipped tests in $log.log" >&2
+        return 1
+    fi
+}
+
+mode=${1:-all}
+if (($# > 1)); then usage >&2; exit 2; fi
+case "$mode" in
+    doctor) doctor; exit ;;
+    -h|--help) usage; exit ;;
+    all|roundtrip|binding|repair|sheets|concurrency) ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+base=${EXCELIZEX_EVIDENCE_DIR:-${TMPDIR:-/tmp}}
+mkdir -p "$base"
+base=$(cd "$base" && pwd -P)
+EXCELIZEX_RUN=$(mktemp -d "$base/excelizex-$mode.XXXXXXXX")
+export EXCELIZEX_RUN
+echo "Evidence: $EXCELIZEX_RUN"
+finish() {
+    local rc=$?
+    if ((rc)); then
+        echo "FAIL $mode ($rc)" | tee "$EXCELIZEX_RUN/result.txt" >&2
+    else
+        echo "PASS $mode" | tee "$EXCELIZEX_RUN/result.txt"
+    fi
+}
+trap finish EXIT
+doctor 2>&1 | tee "$EXCELIZEX_RUN/doctor.log"
+if git rev-parse --verify HEAD > "$EXCELIZEX_RUN/revision.txt" 2>/dev/null; then
+    git --no-optional-locks status --short >> "$EXCELIZEX_RUN/revision.txt"
+fi
+if [[ $mode == all ]]; then
+    run vet go vet ./...
+    run tests go test -count=1 -v ./...
+    run race go test -race -count=1 -v ./...
+    for feature in roundtrip binding repair sheets concurrency; do
+        cases_for "$feature"
+        require_pass tests "${cases[@]}"
+        require_pass race "${cases[@]}"
+    done
+else
+    cases_for "$mode"
+    flags=()
+    if [[ $mode == concurrency ]]; then flags+=(-race); fi
+    pattern=$(IFS='|'; echo "${cases[*]}")
+    run "$mode" go test "${flags[@]}" -count=1 -v -run "^($pattern)$" ./...
+    require_pass "$mode" "${cases[@]}"
+fi
+
+check_files() {
+    local group=$1 test=$2
+    if [[ $mode != all && $mode != "$group" ]]; then return; fi
+    if [[ $# == 3 ]]; then
+        run "$3" go run "./examples/$3" -dir "$EXCELIZEX_RUN/$3"
+    fi
+    run "$group-check" go test -count=1 -v -run "^$test$" "$skill/workbooks_test.go"
+    require_pass "$group-check" "$test"
+}
+
+check_files repair TestEnrollmentFiles enrollment
+check_files roundtrip TestScoreFiles scores
+check_files sheets TestMultiSheetReopen

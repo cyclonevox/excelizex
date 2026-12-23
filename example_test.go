@@ -3,7 +3,9 @@ package excelizex_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	excelizex "github.com/cyclonevox/excelizex"
 	"github.com/cyclonevox/excelizex/layout"
@@ -90,6 +92,63 @@ func ExampleWrite() {
 	fmt.Println("written ok")
 	// Output:
 	// written ok
+}
+
+// ExampleWrite_timeLayout shows keeping time-of-day and offset with a time tag.
+func ExampleWrite_timeLayout() {
+	type eventRow struct {
+		Date time.Time `excel:"日期"`
+		At   time.Time `excel:"时间" time:"2006-01-02T15:04:05Z07:00"`
+	}
+	at, err := time.Parse(time.RFC3339, "2026-12-23T18:25:03+08:00")
+	if err != nil {
+		fmt.Println("parse:", err)
+
+		return
+	}
+	wb := excelizex.New()
+	defer wb.Close()
+	if err := excelizex.Write[eventRow](wb.Sheet("时间").WithLayout(layout.HeaderData{})).
+		Rows(eventRow{Date: at, At: at}).Apply(); err != nil {
+		fmt.Println("write:", err)
+
+		return
+	}
+	date, _ := wb.File().GetCellValue("时间", "A2")
+	atCell, _ := wb.File().GetCellValue("时间", "B2")
+	fmt.Println(date, atCell)
+	// Output:
+	// 2026-12-23 2026-12-23T18:25:03+08:00
+}
+
+// ExampleRead_each shows checking the top-level error before result row errors.
+func ExampleRead_each() {
+	wb := excelizex.New()
+	defer wb.Close()
+	if err := excelizex.Write[StudentRow](wb.Sheet("导入").WithLayout(layout.HeaderData{})).
+		Rows(StudentRow{Name: "甲", Age: 18, Grade: 1}, StudentRow{Name: "乙", Age: 20, Grade: 2}).
+		Apply(); err != nil {
+		fmt.Println("write:", err)
+
+		return
+	}
+	res, err := excelizex.Read[StudentRow](wb.Sheet("导入").WithLayout(layout.HeaderData{})).
+		Each(context.Background(), func(_ excelizex.Context, row StudentRow) error {
+			if row.Name == "乙" {
+				return errors.New("service rejected")
+			}
+			return nil
+		})
+	if err != nil {
+		fmt.Println("each:", err)
+
+		return
+	}
+	if res.HasErrors() {
+		fmt.Println("row errors:", len(res.Errors()))
+	}
+	// Output:
+	// row errors: 1
 }
 
 type exampleScoreRow struct {

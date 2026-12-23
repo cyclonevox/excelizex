@@ -293,9 +293,11 @@ func TestWriteCascadeDropdown(t *testing.T) {
 		t.Fatalf("expected parent and child validations, got %d", len(dvs))
 	}
 	foundIndirect := false
+	var childFormula string
 	for _, dv := range dvs {
 		if strings.Contains(dv.Formula1, "INDIRECT") {
 			foundIndirect = true
+			childFormula = dv.Formula1
 			break
 		}
 	}
@@ -305,10 +307,26 @@ func TestWriteCascadeDropdown(t *testing.T) {
 	names := wb.File().GetDefinedName()
 	var gotNames []string
 	for _, n := range names {
-		gotNames = append(gotNames, n.Name)
+		if strings.Contains(n.RefersTo, "'地区_tree'!") {
+			gotNames = append(gotNames, n.Name)
+		}
 	}
-	if !containsName(gotNames, "浙江") || !containsName(gotNames, "江苏") {
+	if len(gotNames) != 2 || gotNames[0] == gotNames[1] {
 		t.Fatalf("defined names: %v", gotNames)
+	}
+	for _, n := range names {
+		if !strings.Contains(n.RefersTo, "'地区_tree'!") {
+			continue
+		}
+		prefix := strings.TrimSuffix(n.Name, "浙江")
+		prefix = strings.TrimSuffix(prefix, "江苏")
+		if prefix == "" || !strings.Contains(childFormula, prefix) {
+			t.Fatalf("INDIRECT formula %q does not reference prefix for %q", childFormula, n.Name)
+		}
+	}
+	if !containsName(gotNames, "浙江") && !strings.Contains(gotNames[0], "浙江") &&
+		!strings.Contains(gotNames[1], "浙江") {
+		t.Fatalf("defined names lost parent value: %v", gotNames)
 	}
 }
 

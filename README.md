@@ -8,7 +8,7 @@ Excelizex 的目标：用 golang 做 excel 导入导出时，让开发者写得�
 
 实际业务里最烦的往往不是读写单元格，而是：Excel 给你的是一堆 string，你手里却已经有一套带 tag、带校验、还可能嵌套的 DTO。以前为了一张导入表，controller / service 外面经常要写很多重复代码，并且无法使用已有的验证。这个库就是想把这部分省略。
 
-现在这套 API 是泛型的 `Read[T]` / `Write[T]`：Schema 和 Layout 分开，DTO 上用 `ExcelField` / `Excel{字段}` 做转换，校验只留可插拔接口。
+现在这套 API 是泛型的 `Read[T]` / `Write[T]`：Schema 和 Layout 分开，DTO 上用 `ExcelField` / `Excel{字段}` 做转换，校验只留可插拔接口。它们是包级泛型函数，写法是 `excelizex.Read[T](sheet)` / `excelizex.Write[T](sheet)`；`Sheet` 上没有 `.Read` / `.Write` 方法（Go 不支持泛型方法）。
 
 校验：库里只留接口，tag 和具体校验交给项目里的 validator，不会在库里去解析 `validate` tag。
 
@@ -112,12 +112,13 @@ import (
 | 点 | 写法 |
 | --- | --- |
 | 表头列 | `excel:"姓名"` |
-| 提示行核对 | 多数情况 `WithNotice("...")`；需要读时核对提示文案时再留 `excel:"notice"` |
+| 提示行核对 | 多数情况 `WithNotice("...")`；需要读时核对提示文案时再留 `excel:"notice"`（支持 inline 嵌套完整路径；nil 内联指针视为空，显式 `WithNotice` 优先） |
 | 转换 | DTO：`ExcelFieldImporter` / `ExcelFieldExporter`，或 `ExcelGrade` / `ExcelExportGrade` |
 | 校验 tag | `validate:"..."`（或你自己 validator 的 tag），库不解析 |
 | 忽略字段 | `excel:"-"` |
-| 嵌套展平 | `excel:",inline"` |
-| 动态列 | `excel:",extend"`（字段类型必须是 `map[string]string`；也认旧写法 `excel:"extend"`） |
+| 嵌套展平 | `excel:",inline"`（匿名嵌入字段会保留完整字段路径，支持同名与遮蔽） |
+| 动态列 | `excel:",extend"`（字段类型必须是 `map[string]string` 或底层为 string 键值的命名 map 类型；也认旧写法 `excel:"extend"`） |
+| 时间格式 | `time:"2006-01-02T15:04:05Z07:00"`（默认只写日期 `2006-01-02`） |
 
 内置样式名可以组合，例如 `style:"header-red,body"`。自定义样式用 `wb.RegisterStyle(...)`。
 
@@ -165,12 +166,14 @@ func (r *Row) ExcelExportGrade() (string, error) {
 然后 `New()` 出一个 workbook，链式写出去：
 
 ```go
+const noticeText = "请填写信息" // 导入和导出共用同一个提示常量
+
 wb := excelizex.New()
 defer wb.Close()
 
 err := excelizex.Write[Row](wb.Sheet("导入").
     WithLayout(layout.NoticeHeaderData{}).
-    WithNotice("请填写信息")).
+    WithNotice(noticeText)).
     Dropdown("等级", []string{"A", "B"}).
     Protect("secret"). // 可选
     Rows(rows...).
@@ -182,12 +185,14 @@ err := excelizex.Write[Row](wb.Sheet("导入").
 ```go
 excelizex.Write[Row](wb.Sheet("导入").
     WithLayout(layout.NoticeHeaderData{}).
-    WithNotice("请填写信息")).
+    WithNotice(noticeText)).
     Template().
     Apply()
 ```
 
-`Apply()` 是整表重建：会先清掉目标 Sheet 上旧的数据行、数据验证，以及本库写选项时生成的辅助表，再写出这次的 notice / 表头 / 数据。所以同一张表第二次 `Apply`（包括再出一遍 `Template()`）不会残留上次的数据行。
+`Rows(...)` 只是往当前 builder 追加待写行。同一个 builder 连续多次 `Rows(...)` + `Apply()` 时，第二次仍会带上第一次追加的行（例如先后写入甲、乙，第二次 `Apply` 后甲、乙都在）。`Apply()` 重建的是目标 Sheet 的内容（旧的数据行、数据验证，以及本库拥有归属信息的辅助表），不会重置 builder 的 `rows`；如果要替换整批数据，请新建 builder（`excelizex.Write[T](...)`）再 `Apply()`。
+
+本库会为辅助表（`*_opts` / `*_tree`）和级联定义名称保存可随文件持久化的归属信息，并关联完整的目标表名；辅助表使用合法且短的 codeName 标记，不会仅凭后缀、隐藏状态或引用字符串判断。无需使用这些辅助对象时会保留用户自己的同名表/定义名称；如果必须占用但无法确认归属，会在修改目标表前返回错误。同一张表第二次 `Apply`（包括再出一遍 `Template()`）不会残留上次的数据行，保存重开后也会按归属信息清理本库对象。
 
 保存用 `wb.Save(w)`；实在要逃逸可以 `wb.File()` 拿底层 `*excelize.File`（但注意下面并发那节）。工作表保护走 `Protect(password)`。
 
@@ -220,9 +225,9 @@ err := excelizex.Write[ScoreRow](wb.Sheet("成绩").WithLayout(layout.HeaderData
     Apply()
 ```
 
-读的时候，表里多出来、不在 schema 里的列会进 `Extra`。`Rows()` 如果没调 `Extend`，会按各行 key 的排序并集补列。
+读的时候，表里多出来、不在 schema 里的列会进 `Extra`。`Rows()` 如果没调 `Extend`，会按各行 key 的排序并集补列。显式 `Extend(...)`、自动收集键和 `Stream` 共用同一套表头校验：空白、首尾空格、与固定列冲突或重复的键都会在改表前报错。
 
-大批量导出用 `Stream`（不要和 `Rows` / `Template` 一起用）。`yield` 里不要再调同一个 Workbook 的其它方法（`Apply` 正拿着锁）：
+大批量导出用 `Stream`（不要和 `Rows` / `Template` 一起用）。流式源只会被消费一次；未显式 `WithNotice` 时，会从首行取 `notice` 字段作为提示（支持 inline 嵌套完整路径，nil 内联指针视为空；显式 `WithNotice` 优先），空流也能正常写出表头。`yield` 里不要再调同一个 Workbook 的其它方法（`Apply` 正拿着锁）：
 
 ```go
 err := excelizex.Write[ScoreRow](wb.Sheet("成绩").WithLayout(layout.HeaderData{})).
@@ -238,16 +243,25 @@ err := excelizex.Write[ScoreRow](wb.Sheet("成绩").WithLayout(layout.HeaderData
     Apply()
 ```
 
-两级下拉（省 → 市）：父格的值必须能当 Excel 定义名称（不要空格）。子列用 `INDIRECT` 指向隐藏表里的名称。可以链式再 `Cascade` 一层，但下一层的选项名不能重复：
+两级/多级下拉（省 → 市 → 区）：父格的值必须能当 Excel 定义名称（不要空格）。每组级联使用独立且稳定的定义名称，定义名称和子列的 `INDIRECT` 公式同步生成；每列只会生成一条正确的数据验证，即使两组父值同名也不会冲突。名称冲突按工作表作用域隔离检查（其他工作表的局部名称不影响当前表），当前表及同批生成名称按不区分大小写预检。可以链式再 `Cascade` 一层。父子列、选项、名称合法性和既有名称冲突都会在修改目标表前校验，失败时不会改动原表：
 
 ```go
-excelizex.Write[Row](wb.Sheet("导入").WithLayout(layout.HeaderData{})).
+type RegionRow struct {
+    Name     string `excel:"姓名"`
+    Province string `excel:"省"`
+    City     string `excel:"市"`
+}
+
+err := excelizex.Write[RegionRow](wb.Sheet("导入").WithLayout(layout.HeaderData{})).
     Cascade("市", "省", map[string][]string{
         "浙江": {"杭州", "宁波"},
         "江苏": {"南京", "苏州"},
     }).
     Template().
     Apply()
+if err != nil {
+    return err
+}
 ```
 
 双表头写出：
@@ -288,7 +302,7 @@ defer wb.Close()
 
 rows, res, err := excelizex.Read[Row](wb.Sheet("导入").
     WithLayout(layout.NoticeHeaderData{}).
-    WithNotice("请按模板填写")). // 需要核对提示文案时再用
+    WithNotice(noticeText)). // 需要核对提示文案时再用
     Validate(myValidator).
     Collect(ctx)
 // rows：绑定+校验都过了的行
@@ -298,20 +312,41 @@ rows, res, err := excelizex.Read[Row](wb.Sheet("导入").
 如果更想逐行进业务（可以并发）：
 
 ```go
-_, err = excelizex.Read[Row](wb.Sheet("导入").WithLayout(layout.NoticeHeaderData{})).
+res, err := excelizex.Read[Row](wb.Sheet("导入").WithLayout(layout.NoticeHeaderData{})).
     Validate(myValidator).
     Each(ctx, func(ctx excelizex.Context, row Row) error {
         return svc.Create(ctx, row)
     }, excelizex.Concurrency(8))
+if err != nil {
+    return err // 读取、FailFast、取消等顶层错误
+}
+if res.HasErrors() {
+    // 业务回调/行校验失败会记在 res.Errors()，此时顶层 err 可以是 nil。
+    // 先处理顶层 err，再检查 HasErrors；不要对未完成的部分结果生成返修表。
+    for _, rowErr := range res.Errors() {
+        log.Printf("第 %d 行: %v", rowErr.Row, rowErr.Messages)
+    }
+}
 ```
 
-Excel 行结构和 Service 命令对不上时，用 `EachMap` 做一层很薄的映射就行，没必要硬把 tag 贴到大聚合根上。
+Excel 行结构和 Service 命令对不上时，用 `EachMap` 做一层很薄的映射就行，没必要硬把 tag 贴到大聚合根上。`EachMap` 复用 `Each` 的完成/错误语义；nil mapper 或 nil callback 会在启动工作前返回明确错误。
+
+`WriteErrors` 只会接受完整扫描的结果：`FailFast` 中止或 context 取消产生的部分结果会在删除任何数据行前被拒绝；已有错误列会按实际列索引更新并保留其右侧数据，多行/分组表头只追加末级错误单元格，提示行、合并和上层文字都会保留。
 
 ---
 
 ### 字段转换
 
 单元格读上来永远是 string。常见类型（string / 数字 / bool / time）库会帮你转。业务枚举、特殊格式挂在 **DTO 方法**上。
+
+`time.Time` 默认只输出日期 `2006-01-02`；需要保留时分秒或时区偏移时，用 `time` tag 指定布局，例如：
+
+```go
+type EventRow struct {
+    Date time.Time `excel:"日期"` // 默认输出 2026-12-23
+    At   time.Time `excel:"时间" time:"2006-01-02T15:04:05Z07:00"` // 保留时分秒和偏移
+}
+```
 
 库导出了两个兜底接口（实现对应方法即可，不必显式写 `var _ ExcelFieldImporter = ...`）：
 
@@ -387,7 +422,7 @@ type Validator interface {
 }
 ```
 
-绑定完成后、业务回调前，会对每行调用 `Validate(&row)`（传指针，方便 `Struct()` 写回）。  
+绑定完成后、业务回调前，会对每行调用 `Validate(rowPtr)`，统一传入 `*Row`（方便 `Struct()` 写回；即使读取的是 `Read[*Row]`，校验器拿到的也是 `*Row`，不再传 `**Row`，依赖 `**Row` 的旧调用方需要调整）。校验器对字段的写回会反映到后续结果/回调中。
 DTO 上的 `validate:"required,id_card"` 之类，仍然由你项目里的 playground / validatorx 解释。
 
 例如：
@@ -408,10 +443,11 @@ func (r rowValidator) Validate(row any) error {
 
 - Workbook 上的库方法（`Save` / `Close` / `Apply` / 读表 / `WriteErrors` 等）内部有互斥，可以和 `Each` 一起用，不至于数据竞争。
 - `Each` 默认并发是 **1**（串行）。`Concurrency(n)` / `SetConcurrency(n)` 控制 worker 上限。
+- `Each` / `EachMap` 不是流式读取：它会先通过 `GetRows` 把整张表读入内存，建立任务列表后再调度回调；并发度只限制同时在执行的任务数，内存占用仍随表规模增长。真正的流式写出是导出侧的 `Stream`（excelize StreamWriter）。
 - `File()` 是逃逸口：返回的 `*excelize.File` **不受**库锁保护，不要跟正在并发跑的库 API 混用同一句柄。
 - 大文件可以看 `WithUnzipSizeLimit` / `WithUnzipXMLSizeLimit`。
 
-依赖上锁定 Go 1.22+。底层 excelize 先停在 `v2.9.0`：上游 `v2.9.1+` / `v2.10+` 会抬高 Go 版本要求，go 版本升级后面会逐步考虑。
+依赖上锁定 Go 1.22+。底层 excelize 先停在 `v2.9.0`：上游 `v2.9.1+` / `v2.10+` 会抬高 Go 版本要求，go 版本升级后面会逐步考虑。注意 `v2.9.0` 仍存在上游已公告的安全问题；修复版本 `v2.11.1` 要求 Go 1.26.0，升级需要单独评估并同步 CI 和最低 Go 版本，本次功能分支没有升级依赖，也没有把相关风险标为已修复。
 
 ---
 
@@ -430,6 +466,12 @@ go run ./examples/scores
 ```
 
 Godoc 短示例见 [`example_test.go`](example_test.go)（含 `ExampleWrite_extend` / `_stream` / `_cascade` / `_grouped`）。
+
+### 本地验证
+
+在仓库根目录运行 `.agents/skills/verify-excelizex/verify all`，可执行 Go 检查、竞态检测和工作簿复验。需要 Bash、CGO 和 C 编译器。脚本会打印本次日志与 Excel 文件的独立目录。只验证一项功能时，可按[验证地图](.agents/skills/verify-excelizex/features/README.md)选择命令，例如 `.agents/skills/verify-excelizex/verify repair` 只跑报名和返修流程。
+
+运行 `.agents/skills/verify-excelizex-formal/check`，用 TLC 枚举辅助表归属、扫描中止与回写、工作簿关闭的有限状态，并用 Go API 核对结果。需要 Python 3.9+ 和 Java 11+。检查范围、工具版本和故障注入见[有界形式化验证](.agents/skills/verify-excelizex-formal/SKILL.md)。
 
 ---
 

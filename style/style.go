@@ -3,6 +3,7 @@ package style
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/xuri/excelize/v2"
@@ -127,7 +128,12 @@ func isEmptyJSONValue(v any) bool {
 type Registry struct {
 	f    *excelize.File
 	defs map[string]Style
-	ids  map[string]int
+	ids  map[string]styleCacheEntry
+}
+
+type styleCacheEntry struct {
+	id    int
+	parts []string
 }
 
 // NewRegistry creates a style registry bound to a workbook file.
@@ -135,7 +141,7 @@ func NewRegistry(f *excelize.File) *Registry {
 	return &Registry{
 		f:    f,
 		defs: make(map[string]Style),
-		ids:  make(map[string]int),
+		ids:  make(map[string]styleCacheEntry),
 	}
 }
 
@@ -146,8 +152,8 @@ func (r *Registry) Register(s Style) error {
 	}
 	name := s.Name()
 	r.defs[name] = s
-	for key := range r.ids {
-		if styleKeyUses(key, name) {
+	for key, entry := range r.ids {
+		if partsContain(entry.parts, name) {
 			delete(r.ids, key)
 		}
 	}
@@ -155,8 +161,8 @@ func (r *Registry) Register(s Style) error {
 	return nil
 }
 
-func styleKeyUses(key, name string) bool {
-	for _, part := range strings.Split(key, "+") {
+func partsContain(parts []string, name string) bool {
+	for _, part := range parts {
 		if part == name {
 			return true
 		}
@@ -169,8 +175,8 @@ func styleKeyUses(key, name string) bool {
 func (r *Registry) RegisterDefaults() error {
 	defaults := []Style{
 		New("notice", &excelize.Style{
-			Font:      &excelize.Font{Bold: true, Color: "#FF0000"},
-			Alignment: &excelize.Alignment{WrapText: true},
+			Font:       &excelize.Font{Bold: true, Color: "#FF0000"},
+			Alignment:  &excelize.Alignment{WrapText: true},
 			Protection: &excelize.Protection{Locked: true},
 		}),
 		New("header", &excelize.Style{
@@ -208,18 +214,21 @@ func (r *Registry) RegisterDefaults() error {
 
 // Resolve combines style parts (via Append) and returns an excelize style ID.
 func (r *Registry) Resolve(parts ...string) (int, error) {
-	if len(parts) == 0 {
+	normalized := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			normalized = append(normalized, part)
+		}
+	}
+	if len(normalized) == 0 {
 		return 0, fmt.Errorf("style: empty style list")
 	}
-	key := joinParts(parts)
-	if id, ok := r.ids[key]; ok {
-		return id, nil
+	key := cacheKey(normalized)
+	if entry, ok := r.ids[key]; ok {
+		return entry.id, nil
 	}
 	var combined Style
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
+	for _, part := range normalized {
 		s, ok := r.defs[part]
 		if !ok {
 			return 0, fmt.Errorf("style: unknown %q", part)
@@ -237,24 +246,21 @@ func (r *Registry) Resolve(parts ...string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("style: new style: %w", err)
 	}
-	r.ids[key] = id
+	r.ids[key] = styleCacheEntry{id: id, parts: append([]string(nil), normalized...)}
 
 	return id, nil
 }
 
-func joinParts(parts []string) string {
-	out := ""
+func cacheKey(parts []string) string {
+	var b strings.Builder
 	for _, p := range parts {
-		if p == "" {
-			continue
-		}
-		if out != "" {
-			out += "+"
-		}
-		out += p
+		b.WriteString(strconv.Itoa(len(p)))
+		b.WriteByte(':')
+		b.WriteString(p)
+		b.WriteByte(';')
 	}
 
-	return out
+	return b.String()
 }
 
 // SplitRole splits a comma-separated style tag into role parts; each role may use + for Append.

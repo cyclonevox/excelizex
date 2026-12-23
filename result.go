@@ -28,19 +28,22 @@ type Result struct {
 	layout       layout.Layout
 	dataStartRow int
 	headerRow    int
+	headerEndRow int
 
-	mu     sync.Mutex
-	errors []RowError
+	mu       sync.Mutex
+	errors   []RowError
+	complete bool
 }
 
 func newResult(sheet string, lyt layout.Layout) *Result {
-	start, _ := lyt.HeaderRows()
+	start, end := lyt.HeaderRows()
 
 	return &Result{
 		SheetName:    sheet,
 		layout:       lyt,
 		dataStartRow: lyt.DataStartRow(),
 		headerRow:    start,
+		headerEndRow: end,
 	}
 }
 
@@ -62,12 +65,19 @@ func (r *Result) addError(row int, cells []string, msgs ...string) {
 	})
 }
 
-// Errors returns a copy of collected row errors, sorted by Excel row number.
+// Errors returns a deep copy of collected row errors (including RawCells and
+// Messages), sorted stably by Excel row number.
 func (r *Result) Errors() []RowError {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]RowError, len(r.errors))
-	copy(out, r.errors)
+	for i, e := range r.errors {
+		out[i] = RowError{
+			Row:      e.Row,
+			RawCells: append([]string(nil), e.RawCells...),
+			Messages: append([]string(nil), e.Messages...),
+		}
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].Row < out[j].Row
 	})
@@ -83,10 +93,32 @@ func (r *Result) HasErrors() bool {
 	return len(r.errors) > 0
 }
 
+// Complete reports whether the read scanned every data row to normal completion.
+// Partial results from FailFast aborts or context cancellation return false and
+// are rejected by WriteErrors.
+func (r *Result) Complete() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.complete
+}
+
+func (r *Result) markComplete() {
+	r.mu.Lock()
+	r.complete = true
+	r.mu.Unlock()
+}
+
 // WriteErrors rewrites the sheet keeping only failed rows and appending an error column.
+// It refuses partial results from FailFast aborts or context cancellation before
+// deleting any data rows. Existing error columns are updated in place, and the
+// upper/merged header rows and notice row are preserved.
 func (wb *Workbook) WriteErrors(res *Result) error {
 	if res == nil || !res.HasErrors() {
 		return nil
+	}
+	if !res.Complete() {
+		return fmt.Errorf("write errors: incomplete scan result; refusing to rewrite sheet")
 	}
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
@@ -99,34 +131,70 @@ func (wb *Workbook) WriteErrors(res *Result) error {
 	if err != nil {
 		return fmt.Errorf("write errors: get rows: %w", err)
 	}
-
-	if err := wb.removeDataRows(sheet, res.dataStartRow, len(rows)); err != nil {
-		return err
-	}
-
 	headers := append([]string(nil), res.Headers...)
 	if len(headers) == 0 {
 		return fmt.Errorf("write errors: missing headers")
 	}
-	if !hasErrorColumn(headers) {
-		headers = append(headers, errorColumnHeader)
+	leafRow := res.headerEndRow
+	if leafRow < 1 {
+		leafRow = res.headerRow
 	}
-	headerAddr, err := excelize.JoinCellName("A", res.headerRow)
+	if leafRow < 1 || leafRow > len(rows) {
+		return fmt.Errorf("write errors: header row out of range")
+	}
+	leafCells := rows[leafRow-1]
+	width := len(headers)
+	for len(leafCells) > 0 && strings.TrimSpace(leafCells[len(leafCells)-1]) == "" {
+		leafCells = leafCells[:len(leafCells)-1]
+	}
+	if len(leafCells) > width {
+		width = len(leafCells)
+	}
+	errIdx := -1
+	for i, c := range leafCells {
+		if strings.TrimSpace(c) == errorColumnHeader {
+			errIdx = i
+			break
+		}
+	}
+	appended := false
+	if errIdx < 0 {
+		errIdx = width
+		for _, e := range res.Errors() {
+			if len(e.RawCells) > errIdx {
+				errIdx = len(e.RawCells)
+			}
+		}
+		appended = true
+	}
+	if errIdx+1 > width {
+		width = errIdx + 1
+	}
+	errCol, err := excelize.ColumnNumberToName(errIdx + 1)
 	if err != nil {
 		return err
 	}
-	if err := wb.f.SetSheetRow(sheet, headerAddr, &headers); err != nil {
-		return fmt.Errorf("write errors: set header: %w", err)
+	var headerAddr string
+	if appended {
+		headerAddr, err = excelize.JoinCellName(errCol, leafRow)
+		if err != nil {
+			return err
+		}
+		if err := wb.f.SetCellStr(sheet, headerAddr, errorColumnHeader); err != nil {
+			return fmt.Errorf("write errors: set header: %w", err)
+		}
 	}
-
-	errCol, err := excelize.ColumnNumberToName(len(headers))
-	if err != nil {
+	if err := wb.removeDataRows(sheet, res.dataStartRow, len(rows)); err != nil {
 		return err
 	}
 
 	writeRow := res.dataStartRow
 	for _, e := range res.Errors() {
-		row := padRow(e.RawCells, len(headers)-1)
+		rowWidth := width
+		if len(e.RawCells) > rowWidth {
+			rowWidth = len(e.RawCells)
+		}
+		row := padRow(e.RawCells, rowWidth)
 		addr, err := excelize.JoinCellName("A", writeRow)
 		if err != nil {
 			return err
@@ -155,14 +223,6 @@ func (wb *Workbook) removeDataRows(sheet string, startRow, totalRows int) error 
 	}
 
 	return nil
-}
-
-func hasErrorColumn(headers []string) bool {
-	if len(headers) == 0 {
-		return false
-	}
-
-	return headers[len(headers)-1] == errorColumnHeader
 }
 
 func padRow(cells []string, width int) []string {

@@ -2,71 +2,25 @@ package excelizex
 
 import (
 	"fmt"
-	"sort"
+	"strings"
 
 	"github.com/cyclonevox/excelizex/layout"
 	"github.com/xuri/excelize/v2"
 )
 
-func applyCascades(wb *Workbook, sheet string, lyt layout.Layout, headers []string, specs []cascadeSpec) error {
+func applyCascades(wb *Workbook, sheet string, lyt layout.Layout, specs []resolvedCascade) error {
 	if len(specs) == 0 {
 		return nil
 	}
 	treeSheet := treeSheetName(sheet)
-	idx, err := wb.f.GetSheetIndex(treeSheet)
-	if err != nil {
-		return fmt.Errorf("write: tree sheet index: %w", err)
-	}
-	if idx == -1 {
-		if _, err := wb.f.NewSheet(treeSheet); err != nil {
-			return fmt.Errorf("write: tree sheet: %w", err)
-		}
-	}
 	dataStart := lyt.DataStartRow()
-	treeCol := 1
-	childSeen := make(map[string]struct{})
 	for _, spec := range specs {
-		if spec.child == spec.parent {
-			return fmt.Errorf("write: cascade: child and parent are both %q", spec.child)
-		}
-		if _, dup := childSeen[spec.child]; dup {
-			return fmt.Errorf("write: cascade: duplicate child header %q", spec.child)
-		}
-		childSeen[spec.child] = struct{}{}
-		parentIdx := columnIndex(headers, spec.parent)
-		if parentIdx < 0 {
-			return fmt.Errorf("write: cascade: unknown parent header %q", spec.parent)
-		}
-		childIdx := columnIndex(headers, spec.child)
-		if childIdx < 0 {
-			return fmt.Errorf("write: cascade: unknown child header %q", spec.child)
-		}
-		parentCol, err := excelize.ColumnNumberToName(parentIdx + 1)
-		if err != nil {
-			return err
-		}
-		childCol, err := excelize.ColumnNumberToName(childIdx + 1)
-		if err != nil {
-			return err
-		}
-		keys := make([]string, 0, len(spec.tree))
-		for k := range spec.tree {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, parentVal := range keys {
-			children := spec.tree[parentVal]
-			if parentVal == "" {
-				return fmt.Errorf("write: cascade %q: empty parent value", spec.parent)
-			}
-			if len(children) == 0 {
-				return fmt.Errorf("write: cascade %q: no options for %q", spec.child, parentVal)
-			}
-			treeColName, err := excelize.ColumnNumberToName(treeCol)
+		for _, entry := range spec.entries {
+			treeColName, err := excelize.ColumnNumberToName(entry.treeCol)
 			if err != nil {
 				return err
 			}
-			for i, child := range children {
+			for i, child := range entry.options {
 				cell, err := excelize.JoinCellName(treeColName, i+1)
 				if err != nil {
 					return err
@@ -75,19 +29,28 @@ func applyCascades(wb *Workbook, sheet string, lyt layout.Layout, headers []stri
 					return fmt.Errorf("write: cascade options: %w", err)
 				}
 			}
-			refers := fmt.Sprintf("%s!$%s$1:$%s$%d", quoteSheetForFormula(treeSheet), treeColName, treeColName, len(children))
+			refers := fmt.Sprintf("%s!$%s$1:$%s$%d", quoteSheetForFormula(treeSheet), treeColName, treeColName, len(entry.options))
+			meta := ownerMeta{
+				Kind:   "cascade",
+				Target: sheet,
+				Group:  spec.group,
+				Parent: entry.parentValue,
+				Child:  spec.child,
+				Name:   entry.name,
+			}
 			if err := wb.f.SetDefinedName(&excelize.DefinedName{
-				Name:     parentVal,
+				Name:     entry.name,
 				RefersTo: refers,
 				Scope:    sheet,
+				Comment:  encodeOwnerMeta(meta),
 			}); err != nil {
-				return fmt.Errorf("write: cascade defined name %q: %w", parentVal, err)
+				return fmt.Errorf("write: cascade defined name %q: %w", entry.name, err)
 			}
-			treeCol++
 		}
-		formula := fmt.Sprintf("INDIRECT($%s%d)", parentCol, dataStart)
+		formula := fmt.Sprintf("INDIRECT(\"%s\"&$%s%d)", cascadeNamePrefixFor(spec.group), spec.parentCol, dataStart)
+		formula = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(formula)
 		dv := excelize.NewDataValidation(true)
-		dv.Sqref = fmt.Sprintf("%s%d:%s1048576", childCol, dataStart, childCol)
+		dv.Sqref = fmt.Sprintf("%s%d:%s1048576", spec.childCol, dataStart, spec.childCol)
 		dv.SetSqrefDropList(formula)
 		dv.ShowInputMessage = true
 		dv.ShowErrorMessage = true

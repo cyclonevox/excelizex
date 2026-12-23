@@ -36,19 +36,14 @@ func walkStruct(t reflect.Type, prefix string, s *Schema) error {
 			if s.Notice != "" {
 				return fmt.Errorf("schema: duplicate notice tag on %s", f.Name)
 			}
-			s.Notice = f.Name
+			s.Notice = prefix + f.Name
 			continue
 		}
 		if shouldInline(f, excelTag) {
 			if ft.Kind() != reflect.Struct {
 				return fmt.Errorf("schema: inline field %s must be a struct (or *struct), got %s", f.Name, f.Type)
 			}
-			subPrefix := prefix
-			if !f.Anonymous {
-				subPrefix = prefix + f.Name + "."
-			} else if prefix == "" {
-				subPrefix = ""
-			}
+			subPrefix := prefix + f.Name + "."
 			if err := walkStruct(ft, subPrefix, s); err != nil {
 				return err
 			}

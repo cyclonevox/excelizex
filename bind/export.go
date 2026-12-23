@@ -9,7 +9,9 @@ import (
 )
 
 // ExportRow formats one struct instance into cell strings aligned to schema column order.
-// extraHeaders, if given, are appended from the extend map (excel:",extend").
+// Export is read-only: nil inline pointers along a path produce empty cells without
+// allocating or mutating the row. extraHeaders, if given, are appended from the extend
+// map (excel:",extend"); named string-keyed string map types are supported.
 func ExportRow[T any](sc schema.Schema, row T, extraHeaders ...string) ([]string, error) {
 	v := reflect.ValueOf(row)
 	for v.Kind() == reflect.Ptr {
@@ -37,9 +39,12 @@ func ExportRow[T any](sc schema.Schema, row T, extraHeaders ...string) ([]string
 
 			continue
 		}
-		field, err := fieldByPath(v, col.FieldPath)
+		field, found, err := fieldByPathReadOnly(v, col.FieldPath)
 		if err != nil {
 			return nil, err
+		}
+		if !found {
+			continue
 		}
 		s, err := convert.From(field, col.TimeLayout)
 		if err != nil {
@@ -61,7 +66,8 @@ func ExportRow[T any](sc schema.Schema, row T, extraHeaders ...string) ([]string
 	return out, nil
 }
 
-// ExtendMap returns the row's excel:",extend" map, or nil if the schema has none.
+// ExtendMap returns the row's excel:",extend" map as map[string]string, or nil if the
+// schema has none or a pointer along the path is nil.
 func ExtendMap[T any](sc schema.Schema, row T) (map[string]string, error) {
 	if sc.ExtendField == "" {
 		return nil, nil
@@ -84,9 +90,12 @@ func extendMapValue(sc schema.Schema, v reflect.Value) (map[string]string, error
 	if sc.ExtendField == "" {
 		return nil, nil
 	}
-	field, err := fieldByPath(v, sc.ExtendField)
+	field, found, err := fieldByPathReadOnly(v, sc.ExtendField)
 	if err != nil {
 		return nil, err
+	}
+	if !found {
+		return nil, nil
 	}
 	for field.Kind() == reflect.Ptr {
 		if field.IsNil() {
@@ -97,9 +106,13 @@ func extendMapValue(sc schema.Schema, v reflect.Value) (map[string]string, error
 	if field.Kind() != reflect.Map || field.IsNil() {
 		return nil, nil
 	}
-	out, ok := field.Interface().(map[string]string)
-	if !ok {
+	if field.Type().Key().Kind() != reflect.String || field.Type().Elem().Kind() != reflect.String {
 		return nil, fmt.Errorf("bind: extend field %s is not map[string]string", sc.ExtendField)
+	}
+	out := make(map[string]string, field.Len())
+	iter := field.MapRange()
+	for iter.Next() {
+		out[iter.Key().String()] = iter.Value().String()
 	}
 
 	return out, nil

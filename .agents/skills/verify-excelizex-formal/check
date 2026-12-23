@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Run TLC and public API checks without modifying the workbook code."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+CACHE = Path.home() / ".cache" / "excelizex-formal"
+JAR = Path(os.environ.get("TLA2TOOLS", CACHE / "tla2tools-1.7.4.jar")).resolve()
+SHA = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+JAVA = os.environ.get("JAVA") or shutil.which("java") or str(
+    CACHE / "jdk-21.0.13.1+2-jre/bin/java")
+MODELS = ("Companions", "Scan", "Lifetime")
+TESTS = {"TestCompanions": 100, "TestScan": 150, "TestFinalCancellation": 3, "TestLifetime": 360}
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def tools():
+    if not shutil.which(JAVA):
+        raise RuntimeError("Install Java 11+ or set JAVA to its executable")
+    if not JAR.exists() and "TLA2TOOLS" not in os.environ:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=CACHE) as d:
+            tmp = Path(d) / JAR.name
+            with urllib.request.urlopen(URL, timeout=60) as src, tmp.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            if digest(tmp) != SHA:
+                raise RuntimeError("Unexpected TLC download checksum")
+            tmp.replace(JAR)
+    if digest(JAR) != SHA:
+        raise RuntimeError(f"Expected TLC 1.7.4 sha256 {SHA}: {JAR}")
+    for command in (["go", "version"], [JAVA, "-version"], ["git", "rev-parse", "HEAD"]):
+        print(run(command, command[0].split("/")[-1] + ".log").strip())
+    print(f"TLC 1.7.4 sha256 {SHA}")
+
+
+def run(command, log, cwd=ROOT, failure=None):
+    p = subprocess.run(command, cwd=cwd, text=True, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT)
+    (evidence / log).write_text(f"$ {shlex.join(command)}\n{p.stdout}\nexit={p.returncode}\n")
+    if failure is None:
+        ok = p.returncode == 0
+    else:
+        ok = p.returncode > 0 and all(marker in p.stdout for marker in failure)
+    if not ok:
+        raise RuntimeError(f"Unexpected result, see {log}\n{p.stdout[-1200:]}")
+    return p.stdout
+
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise RuntimeError(f"Expected one mutation site for {old!r}, review source drift")
+    return text.replace(old, new)
+
+
+def model(name, rule=None, change=None):
+    log = (rule or name) + ".tlc.log"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        source = (HERE / (name + ".tla")).read_text()
+        if change:
+            source = replace_once(source, *change)
+        (path / (name + ".tla")).write_text(source)
+        shutil.copy(HERE / (name + ".cfg"), path)
+        cmd = [JAVA, "-Xmx384m", "-XX:+UseParallelGC", "-Djava.io.tmpdir=" + tmp,
+               "-cp", str(JAR), "tlc2.TLC", "-cleanup", "-workers", "1",
+               "-config", name + ".cfg", name + ".tla"]
+        if rule:
+            run(cmd, log, path, [f"Invariant {rule} is violated", "State 1:"])
+            return
+        out = run(cmd, log, path)
+        states = re.search(r"(\d+) distinct states found, 0 states left on queue", out)
+        if not states or int(states[1]) < 1 or "No error has been found." not in out:
+            raise RuntimeError(f"Incomplete TLC run, see {log}")
+        print(f"{name}: {states[1]} distinct states, queue empty")
+
+
+# Instrument the guard under serial calls only. TryLock must fail at each
+# wb.f check because the caller already owns the workbook mutex.
+PROBE = """
+func checkedFile(wb *Workbook) *excelize.File {
+    if wb.mu.TryLock() {
+        wb.mu.Unlock()
+        panic("unlocked workbook guard")
+    }
+    return wb.f
+}
+"""
+ORDER = "read-save-apply-repair-close-close"
+
+
+def api(rule=None, mutation=None, probe=False):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        cmd = ["go", "test", "-count=1", "-v", "-timeout=2m"]
+        overlays = {}
+        failure = None
+        label = "locks" if probe else "api"
+        if mutation:
+            file, old, new, test, marker = mutation
+            overlays[file] = replace_once((ROOT / file).read_text(), old, new)
+            cmd += ["-run", "^" + test.replace("/", "$/^") + "$"]
+            failure = ["--- FAIL: " + test + " (", marker]
+            label = rule
+        if probe:
+            if not mutation:
+                cmd += ["-run", "^TestLifetime$/^(" + ORDER + "|close-close-read-save-apply-repair)$"]
+            for file, wb, count in [("workbook.go", "wb", 3), ("write.go", "w.sheet.wb", 1),
+                                    ("result.go", "wb", 1)]:
+                source = overlays.get(file, (ROOT / file).read_text())
+                guard = f"if {wb}.f == nil"
+                if source.count(guard) != count:
+                    raise RuntimeError(f"Review handle guards in {file}")
+                overlays[file] = source.replace(guard, f"if checkedFile({wb}) == nil")
+            overlays["workbook.go"] += PROBE
+        if overlays:
+            for file, content in overlays.items():
+                (path / file).write_text(content)
+            overlay = path / "overlay.json"
+            overlay.write_text(json.dumps({"Replace": {str(ROOT / f): str(path / f) for f in overlays}}))
+            cmd += ["-vet=off", "-overlay=" + str(overlay)]
+        out = run(cmd + [str(HERE / "boundaries_test.go")], label + ".go.log", failure=failure)
+        if not mutation:
+            expected = {"TestLifetime": 2} if probe else TESTS
+            for test, count in expected.items():
+                if out.count("--- PASS: " + test + "/") != count or "--- SKIP:" in out:
+                    raise RuntimeError(f"Expected {count} passing cases in {test}, see {label}.go.log")
+            print(f"{label}: {sum(expected.values())} Go cases passed")
+
+
+# Each named invariant must catch its own model change and the corresponding
+# Go regression. A compiler error or an unrelated test failure is insufficient.
+FAULTS = {
+    "UserSheetsIntact": ("Companions", ('ELSE IF live[k] = "ours"', 'ELSE IF live[k] # "absent"'),
+        ("write.go", "if p.owned && p.exists {", "if p.exists {",
+         "TestCompanions/untagged-absent-0", "companion existence:")),
+    "ConflictBeforeMutation": ("Companions", (r"k \in needed /\ live[k] \in Users", "FALSE"),
+        ("ownership.go", "if needed && p.exists && !p.owned {", "if false {",
+         "TestCompanions/absent-foreign-3", "preflight: conflict=true")),
+    "RightOutcome": ("Companions", ('ELSE IF live[k] = "ours"', 'ELSE IF FALSE'),
+        ("write.go", "if p.owned && p.exists {", "if false {",
+         "TestCompanions/ours-absent-0", "companion existence:")),
+    "Completion": ("Scan", ("complete' = ~cancelled", "complete' = TRUE"),
+        ("read.go", "if err := ctx.Err(); err != nil {\n\t\treturn res, err",
+         "if err := ctx.Err(); false {\n\t\treturn res, err",
+         "TestFinalCancellation/2", "final cancellation:")),
+    "NoPartialRewrite": ("Scan", ("ELSE IF complete THEN", "ELSE IF TRUE THEN"),
+        ("result.go", "if !res.Complete() {", "if false {",
+         "TestScan/collect-3-5-fasttrue", "partial rewrite guard:")),
+    "RightDecision": ("Scan", ("ELSE IF complete THEN", "ELSE IF FALSE THEN"),
+        ("result.go", "if !res.Complete() {", "if true {",
+         "TestScan/each2-2-1-fastfalse", "incomplete scan result")),
+    "Exclusive": ("Lifetime", (r'pc[i] = "ready" /\ owner = "none"',
+                               r'pc[i] = "ready" /\ (owner = "none" \/ i = "getRowsLocked")'),
+        ("workbook.go", "wb.mu.Lock()\n\tdefer wb.mu.Unlock()\n\tif wb.f == nil {\n\t\treturn nil,",
+         "if wb.f == nil {\n\t\treturn nil,", "TestLifetime/" + ORDER, "unlocked workbook guard")),
+    "NoUseAfterClose": ("Lifetime", ("IF nilHandle THEN", r'IF nilHandle /\ i # "Save" THEN'),
+        ("workbook.go", 'if wb.f == nil {\n\t\treturn fmt.Errorf("workbook: closed")',
+         'if false {\n\t\treturn fmt.Errorf("workbook: closed")',
+         "TestLifetime/close-save-read-apply-repair-close", "panic: runtime error: invalid memory address")),
+    "HandleState": ("Lifetime", ("nilHandle' = TRUE", "nilHandle' = FALSE"),
+        ("workbook.go", "wb.f = nil", "// omit invalidation",
+         "TestLifetime/" + ORDER, "handle retained after close")),
+    "AllClosed": ("Lifetime", ("IF nilHandle THEN", r"IF nilHandle \/ i \in Closers THEN"),
+        ("workbook.go", "if wb == nil {", "if true {",
+         "TestLifetime/" + ORDER, "handle retained after close")),
+}
+
+
+def snapshot():
+    expected = {}
+    for line in (HERE / "verified.sha256").read_text().splitlines():
+        sha, path = line.split("  ", 1)
+        expected[path] = sha
+    if not expected:
+        raise RuntimeError("Empty verification manifest")
+    return [f for f, sha in expected.items() if digest(ROOT / f) != sha]
+
+
+def main(self_test):
+    os.environ.update(GOWORK="off", GOFLAGS="-mod=readonly")
+    os.environ.setdefault("GOTOOLCHAIN", "go1.22.12")
+    os.environ.pop("EXCELIZEX_REWRITE_FIXTURES", None)
+    shutil.copy(HERE / "verified.sha256", evidence)
+    stale = snapshot()
+    if stale:
+        print("REVIEW required for", *stale)
+    tools()
+    if self_test:
+        for rule, (name, change, mutation) in FAULTS.items():
+            model(name, rule, change)
+            api(rule, mutation, probe=rule == "Exclusive")
+            print(f"Detected {rule} in both TLC and Go")
+    for name in MODELS:
+        model(name)
+    api(probe=True)
+    api()
+    if stale or snapshot() or digest(evidence / "verified.sha256") != digest(HERE / "verified.sha256"):
+        raise RuntimeError("Verification snapshot changed. Review the model and source before updating it.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true", help="run disposable negative controls first")
+    args = parser.parse_args()
+    parent = os.environ.get("EXCELIZEX_EVIDENCE_DIR")
+    if parent:
+        Path(parent).mkdir(parents=True, exist_ok=True)
+    evidence = Path(tempfile.mkdtemp(prefix="excelizex-formal-", dir=parent)).resolve()
+    print("Evidence", evidence, flush=True)
+    try:
+        main(args.self_test)
+    except (OSError, RuntimeError, ValueError) as e:
+        (evidence / "result.txt").write_text(f"FAIL {e}\n")
+        sys.exit(f"FAIL {e}")
+    status = "PASS self-test + verification" if args.self_test else "PASS verification"
+    (evidence / "result.txt").write_text(status + "\n")
+    print(status)

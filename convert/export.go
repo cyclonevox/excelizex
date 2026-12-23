@@ -9,6 +9,9 @@ import (
 )
 
 // From formats v as a cell string using builtin rules and optional time layout.
+// time.Time uses the given layout or date-only "2006-01-02" by default.
+// encoding.TextMarshaler implemented on a pointer receiver is also invoked for
+// non-addressable values via a copy, so value and pointer exports match.
 func From(v reflect.Value, timeLayout string) (string, error) {
 	if !v.IsValid() {
 		return "", nil
@@ -52,6 +55,16 @@ func textMarshaler(v reflect.Value) (encoding.TextMarshaler, bool) {
 	if v.CanAddr() {
 		if m, ok := v.Addr().Interface().(encoding.TextMarshaler); ok {
 			return m, true
+		}
+	}
+	if v.CanInterface() {
+		ptrType := reflect.PointerTo(v.Type())
+		if ptrType.Implements(reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()) {
+			cp := reflect.New(v.Type())
+			cp.Elem().Set(v)
+			if m, ok := cp.Interface().(encoding.TextMarshaler); ok {
+				return m, true
+			}
 		}
 	}
 

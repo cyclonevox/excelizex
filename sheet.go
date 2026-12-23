@@ -48,7 +48,10 @@ func (s *Sheet) WithNotice(text string) *Sheet {
 }
 
 // Read begins a generic read pipeline for row type T.
-// Use as: wb.Sheet("导入").WithLayout(...).Read[StudentRow]()
+// Use as: excelizex.Read[StudentRow](wb.Sheet("导入").WithLayout(...))
+//
+// Read is a package-level generic function; Sheet has no Read method because
+// Go does not allow generic methods on types.
 func Read[T any](s *Sheet) *ReadBuilder[T] {
 	return &ReadBuilder[T]{
 		sheet:       s,
@@ -58,7 +61,10 @@ func Read[T any](s *Sheet) *ReadBuilder[T] {
 }
 
 // Write begins a generic write pipeline for row type T.
-// Use as: wb.Sheet("导入").WithLayout(...).Write[StudentRow]().Rows(...).Apply()
+// Use as: excelizex.Write[StudentRow](wb.Sheet("导入").WithLayout(...)).Rows(...).Apply()
+//
+// Write is a package-level generic function; Sheet has no Write method because
+// Go does not allow generic methods on types.
 func Write[T any](s *Sheet) *WriteBuilder[T] {
 	return &WriteBuilder[T]{
 		sheet: s,
