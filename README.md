@@ -225,7 +225,7 @@ err := excelizex.Write[ScoreRow](wb.Sheet("成绩").WithLayout(layout.HeaderData
     Apply()
 ```
 
-读的时候，表里多出来、不在 schema 里的列会进 `Extra`。`Rows()` 如果没调 `Extend`，会按各行 key 的排序并集补列。显式 `Extend(...)`、自动收集键和 `Stream` 共用同一套表头校验：空白、首尾空格、与固定列冲突或重复的键都会在改表前报错。
+读的时候，表里多出来、不在 schema 里的列会进 `Extra`。`Rows()` 如果没调 `Extend`，会按数据行顺序收集各行新增的 key（同一行内按键排序），追加到固定列之后。显式 `Extend(...)`、自动收集键和 `Stream` 共用同一套表头校验：空白、首尾空格、与固定列冲突或重复的键都会在改表前报错。
 
 大批量导出用 `Stream`（不要和 `Rows` / `Template` 一起用）。流式源只会被消费一次；未显式 `WithNotice` 时，会从首行取 `notice` 字段作为提示（支持 inline 嵌套完整路径，nil 内联指针视为空；显式 `WithNotice` 优先），空流也能正常写出表头。`yield` 里不要再调同一个 Workbook 的其它方法（`Apply` 正拿着锁）：
 
