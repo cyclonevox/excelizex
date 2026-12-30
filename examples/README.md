@@ -10,7 +10,7 @@ go run ./examples/enrollment
 
 过程文件默认写到 `examples/enrollment/out/`（可用 `-dir` 改）：
 
-| 文件 | 谁产生 |
+| 文件 | 文件内容 / 生成方式 |
 |------|--------|
 | `1-考生模板.xlsx` | 教务处 `Write` + `Template` + 年级下拉 |
 | `2-班主任交回.xlsx` | 按模板填写；含缺姓名、短身份证、年级填成 C |
@@ -22,13 +22,15 @@ go run ./examples/enrollment
 
 ## 期末成绩（动态列 / 分组表头 / 两级下拉 / 流式写）
 
-一张成绩表把新 API 串起来：分组表头、年级→班级下拉、科目列用 `excel:",extend"`，最后 `Stream` 汇总导出。
+一张成绩表串联分组表头、年级→班级下拉、`excel:",extend"` 科目列和 `Stream` 汇总导出。
 
 ```bash
 go run ./examples/scores
 ```
 
-| 文件 | 谁产生 |
+过程文件默认写到 `examples/scores/out/`（可用 `-dir` 改）：
+
+| 文件 | 文件内容 / 生成方式 |
 |------|--------|
 | `1-成绩模板.xlsx` | `Grouped` + `Cascade` + `Extend` + `Template` |
 | `2-已填成绩.xlsx` | 两名学生的语文/数学/英语 |
