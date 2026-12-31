@@ -89,9 +89,10 @@ func BindRow[T any](m Mapping, cells []string) (T, error) {
 		t = t.Elem()
 	}
 	v := reflect.New(t)
+	plan := importPlanFor(t)
 	prepareImportHookReceivers(v.Elem())
 	var catchAll ExcelFieldImporter
-	if hookReceiverReady(v.Elem()) {
+	if plan.hasCatchAll && hookPathReady(v.Elem(), plan.catchAllPath) {
 		if ca, ok := v.Interface().(ExcelFieldImporter); ok {
 			catchAll = ca
 		}

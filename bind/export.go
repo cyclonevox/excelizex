@@ -27,8 +27,9 @@ func ExportRow[T any](sc schema.Schema, row T, extraHeaders ...string) ([]string
 		return nil, fmt.Errorf("bind: expected struct row, got %s", v.Kind())
 	}
 	out := make([]string, len(sc.Columns)+len(extraHeaders))
+	plan := exportPlanFor(structTypeOf(v))
 	var catchAll ExcelFieldExporter
-	if hookReceiverReady(v) {
+	if plan.hasCatchAll && hookPathReady(v, plan.catchAllPath) {
 		if ptr := rowPointer(v); ptr.IsValid() {
 			if ca, ok := ptr.Interface().(ExcelFieldExporter); ok {
 				catchAll = ca
