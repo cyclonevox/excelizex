@@ -57,19 +57,29 @@ type resolvedCascade struct {
 	entries      []cascadeEntry
 }
 
+type resolvedMerge struct {
+	from string
+	to   string
+}
+
 type writePlan struct {
-	sc            schema.Schema
-	lyt           layout.Layout
-	extra         []string
-	headers       []string
-	noticeText    string
-	exportedRows  [][]string
-	dropdowns     []resolvedDropdown
-	cascades      []resolvedCascade
-	optionsSheet  companionPlan
-	treeSheet     companionPlan
-	optionsNeeded bool
-	treeNeeded    bool
+	sc             schema.Schema
+	lyt            layout.Layout
+	extra          []string
+	headers        []string
+	headerRows     [][]any
+	headerMerges   []resolvedMerge
+	headerStyleIDs []int
+	bodyStyleIDs   []int
+	noticeStyleID  int
+	noticeText     string
+	exportedRows   [][]string
+	dropdowns      []resolvedDropdown
+	cascades       []resolvedCascade
+	optionsSheet   companionPlan
+	treeSheet      companionPlan
+	optionsNeeded  bool
+	treeNeeded     bool
 }
 
 // WriteBuilder configures and executes a typed write pipeline.
@@ -132,7 +142,8 @@ func (w *WriteBuilder[T]) Extend(headers ...string) *WriteBuilder[T] {
 // same Workbook from yield (Apply holds the workbook lock). Cannot be combined with Rows or Template.
 // The source is consumed once. Without an explicit WithNotice, the first row's notice field
 // supplies the notice text (full inline field path; nil inline pointers count as empty); an
-// empty stream still writes headers.
+// empty stream still writes headers. If the source returns an error or a row cannot be
+// exported, Apply leaves the target sheet unchanged.
 func (w *WriteBuilder[T]) Stream(src func(yield func(T) error) error) *WriteBuilder[T] {
 	w.streamFn = src
 
@@ -173,8 +184,8 @@ func (w *WriteBuilder[T]) Protect(password string) *WriteBuilder[T] {
 // Rows appends to the builder's row list; reusing a builder across Apply calls
 // writes the accumulated rows again. Create a new builder to replace a batch.
 // Predictable configuration conflicts (headers, dropdown/cascade definitions,
-// companion sheet ownership, defined names) are rejected before the target sheet
-// is modified.
+// companion sheet ownership, defined names, styles and layouts) are rejected
+// before the target sheet is modified.
 func (w *WriteBuilder[T]) Apply() error {
 	w.sheet.wb.mu.Lock()
 	defer w.sheet.wb.mu.Unlock()
@@ -192,6 +203,14 @@ func (w *WriteBuilder[T]) Apply() error {
 	if err != nil {
 		return err
 	}
+	var spool *streamSpool
+	if w.streamFn != nil {
+		spool, err = w.spoolStream(plan)
+		if err != nil {
+			return err
+		}
+		defer spool.close()
+	}
 
 	if err := ensureSheet(w.sheet.wb, w.sheet.name); err != nil {
 		return err
@@ -204,7 +223,7 @@ func (w *WriteBuilder[T]) Apply() error {
 	}
 
 	if w.streamFn != nil {
-		return w.applyStream(plan)
+		return w.applyStream(plan, spool)
 	}
 
 	return w.applyCells(plan)
@@ -263,21 +282,144 @@ func (w *WriteBuilder[T]) buildPlan() (*writePlan, error) {
 	if plan.treeSheet, err = planCompanion(w.sheet.wb, w.sheet.name, treeSheetSuffix, "tree", plan.treeNeeded); err != nil {
 		return nil, err
 	}
+	if err := prepareWriteLayout(plan); err != nil {
+		return nil, err
+	}
+	if w.streamFn == nil {
+		if err := validateCellDataRange(plan, len(plan.exportedRows)); err != nil {
+			return nil, err
+		}
+		plan.noticeStyleID = resolveNoticeStyleID(w.sheet.wb, plan)
+	}
+	if plan.headerStyleIDs, err = resolveColumnStyleIDs(w.sheet.wb, sc, len(extra), 0); err != nil {
+		return nil, err
+	}
+	if plan.bodyStyleIDs, err = resolveColumnStyleIDs(w.sheet.wb, sc, len(extra), 1); err != nil {
+		return nil, err
+	}
 
 	return plan, nil
+}
+
+func prepareWriteLayout(plan *writePlan) error {
+	start, end := plan.lyt.HeaderRows()
+	if start < 1 || end < start || end > excelize.TotalRows {
+		return fmt.Errorf("write: layout header rows %d-%d out of range", start, end)
+	}
+	if dataStart := plan.lyt.DataStartRow(); dataStart < 1 || dataStart > excelize.TotalRows {
+		return fmt.Errorf("write: layout data start row %d out of range", dataStart)
+	}
+	if row, ok := plan.lyt.NoticeRow(); ok && (row < 1 || row > excelize.TotalRows) {
+		return fmt.Errorf("write: layout notice row %d out of range", row)
+	}
+	rows, err := plan.lyt.RenderHeaders(plan.headers)
+	if err != nil {
+		return fmt.Errorf("write: render headers: %w", err)
+	}
+	wantRows := end - start + 1
+	if len(rows) != wantRows {
+		return fmt.Errorf("write: layout rendered %d header rows, HeaderRows expects %d", len(rows), wantRows)
+	}
+	plan.headerRows = rows
+	if m, ok := plan.lyt.(layout.Merger); ok {
+		for _, mg := range m.HeaderMerges(start, len(plan.headers)) {
+			from, err := excelize.CoordinatesToCellName(mg.From+1, mg.Row)
+			if err != nil {
+				return fmt.Errorf("write: merge: %w", err)
+			}
+			to, err := excelize.CoordinatesToCellName(mg.To+1, mg.Row)
+			if err != nil {
+				return fmt.Errorf("write: merge: %w", err)
+			}
+			plan.headerMerges = append(plan.headerMerges, resolvedMerge{from: from, to: to})
+		}
+	}
+
+	return nil
+}
+
+func validateCellDataRange(plan *writePlan, dataRows int) error {
+	dataStart := plan.lyt.DataStartRow()
+	if dataRows > 0 {
+		if err := validateDataRowCount(dataStart, dataRows); err != nil {
+			return err
+		}
+
+		return nil
+	}
+	if hasColumnStyle(plan.sc, 1) && dataStart+999 > excelize.TotalRows {
+		return fmt.Errorf("write: body style range from row %d exceeds sheet row limit", dataStart)
+	}
+
+	return nil
+}
+
+func validateDataRowCount(dataStart, dataRows int) error {
+	if dataRows > 0 && dataStart+dataRows-1 > excelize.TotalRows {
+		return fmt.Errorf("write: %d data rows starting at row %d exceed sheet row limit", dataRows, dataStart)
+	}
+
+	return nil
+}
+
+func hasColumnStyle(sc schema.Schema, role int) bool {
+	for _, col := range sc.Columns {
+		if len(style.SplitRole(col.Style, role)) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func resolveColumnStyleIDs(wb *Workbook, sc schema.Schema, extra, role int) ([]int, error) {
+	ids := make([]int, len(sc.Columns)+extra)
+	if wb.styles == nil {
+		return ids, nil
+	}
+	roleName := "header"
+	if role > 0 {
+		roleName = "body"
+	}
+	for i, col := range sc.Columns {
+		parts := style.SplitRole(col.Style, role)
+		if len(parts) == 0 {
+			continue
+		}
+		id, err := wb.styles.Resolve(parts...)
+		if err != nil {
+			return nil, fmt.Errorf("write: %s style: %w", roleName, err)
+		}
+		ids[i] = id
+	}
+
+	return ids, nil
+}
+
+func resolveNoticeStyleID(wb *Workbook, plan *writePlan) int {
+	if wb.styles == nil {
+		return 0
+	}
+	if _, ok := plan.lyt.NoticeRow(); !ok || plan.noticeText == "" {
+		return 0
+	}
+	if id, err := wb.styles.Resolve("notice"); err == nil {
+		return id
+	}
+
+	return 0
 }
 
 func (w *WriteBuilder[T]) applyCells(plan *writePlan) error {
 	wb := w.sheet.wb
 	sheet := w.sheet.name
-	if err := writeNotice(wb, sheet, plan.lyt, plan.noticeText); err != nil {
+	if err := writeNotice(wb, sheet, plan.lyt, plan.noticeText, plan.noticeStyleID); err != nil {
 		return err
 	}
-	if err := writeHeaders(wb, sheet, plan.lyt, plan.headers); err != nil {
+	if err := writeHeaders(wb, sheet, plan.lyt, plan.headerRows); err != nil {
 		return err
 	}
-	headerStart, _ := plan.lyt.HeaderRows()
-	if err := applyHeaderMerges(wb, sheet, plan.lyt, headerStart, len(plan.headers), nil); err != nil {
+	if err := applyHeaderMerges(wb, sheet, plan.headerMerges, nil); err != nil {
 		return err
 	}
 
@@ -297,7 +439,7 @@ func (w *WriteBuilder[T]) applyCells(plan *writePlan) error {
 		dataCount = len(plan.exportedRows)
 	}
 
-	if err := applyStyles(wb, sheet, plan.lyt, plan.sc, dataCount); err != nil {
+	if err := applyStyles(wb, sheet, plan, dataCount); err != nil {
 		return err
 	}
 	if err := applyDropdowns(wb, sheet, plan.lyt, plan.dropdowns); err != nil {
@@ -317,11 +459,38 @@ func (w *WriteBuilder[T]) applyCells(plan *writePlan) error {
 
 func (w *WriteBuilder[T]) schemaForWrite() (schema.Schema, error) {
 	if w.sheet.schema != nil {
-		return *w.sheet.schema, nil
+		sc := *w.sheet.schema
+		if err := validateExplicitSchema(sc); err != nil {
+			return schema.Schema{}, err
+		}
+
+		return sc, nil
 	}
 	var zero T
 
 	return schema.New(zero)
+}
+
+func validateExplicitSchema(sc schema.Schema) error {
+	if len(sc.Columns) == 0 {
+		return fmt.Errorf("write: schema: empty schema with no columns")
+	}
+	seen := make(map[string]string, len(sc.Columns))
+	for _, col := range sc.Columns {
+		header := col.Header
+		if strings.TrimSpace(header) == "" {
+			return fmt.Errorf("write: schema: empty column header for field %q", col.FieldPath)
+		}
+		if strings.TrimSpace(header) != header {
+			return fmt.Errorf("write: schema: column header %q has leading or trailing whitespace", header)
+		}
+		if prev, ok := seen[header]; ok {
+			return fmt.Errorf("write: schema: duplicate header %q (%s and %s)", header, prev, col.FieldPath)
+		}
+		seen[header] = col.FieldPath
+	}
+
+	return nil
 }
 
 func ensureSheet(wb *Workbook, name string) error {
@@ -490,7 +659,7 @@ func noticeFromRow[T any](sc schema.Schema, row T) (string, error) {
 	return convert.From(f, "")
 }
 
-func writeNotice(wb *Workbook, sheet string, lyt layout.Layout, text string) error {
+func writeNotice(wb *Workbook, sheet string, lyt layout.Layout, text string, styleID int) error {
 	row, ok := lyt.NoticeRow()
 	if !ok || text == "" {
 		return nil
@@ -502,27 +671,17 @@ func writeNotice(wb *Workbook, sheet string, lyt layout.Layout, text string) err
 	if err := wb.f.SetCellStr(sheet, addr, text); err != nil {
 		return fmt.Errorf("write: notice: %w", err)
 	}
-	if wb.styles != nil {
-		if id, err := wb.styles.Resolve("notice"); err == nil {
-			if err := wb.f.SetCellStyle(sheet, addr, addr, id); err != nil {
-				return fmt.Errorf("write: notice style: %w", err)
-			}
+	if styleID != 0 {
+		if err := wb.f.SetCellStyle(sheet, addr, addr, styleID); err != nil {
+			return fmt.Errorf("write: notice style: %w", err)
 		}
 	}
 
 	return nil
 }
 
-func writeHeaders(wb *Workbook, sheet string, lyt layout.Layout, headers []string) error {
-	start, end := lyt.HeaderRows()
-	headerRows, err := lyt.RenderHeaders(headers)
-	if err != nil {
-		return fmt.Errorf("write: render headers: %w", err)
-	}
-	wantRows := end - start + 1
-	if len(headerRows) != wantRows {
-		return fmt.Errorf("write: layout rendered %d header rows, HeaderRows expects %d", len(headerRows), wantRows)
-	}
+func writeHeaders(wb *Workbook, sheet string, lyt layout.Layout, headerRows [][]any) error {
+	start, _ := lyt.HeaderRows()
 	for i, row := range headerRows {
 		addr, err := excelize.JoinCellName("A", start+i)
 		if err != nil {
@@ -537,37 +696,31 @@ func writeHeaders(wb *Workbook, sheet string, lyt layout.Layout, headers []strin
 	return nil
 }
 
-func applyStyles(wb *Workbook, sheet string, lyt layout.Layout, sc schema.Schema, dataRows int) error {
+func applyStyles(wb *Workbook, sheet string, plan *writePlan, dataRows int) error {
 	if wb.styles == nil {
 		return nil
 	}
-	headerStart, headerEnd := lyt.HeaderRows()
-	dataStart := lyt.DataStartRow()
+	headerStart, headerEnd := plan.lyt.HeaderRows()
+	dataStart := plan.lyt.DataStartRow()
 	endDataRow := dataStart + dataRows - 1
 	if dataRows == 0 {
 		endDataRow = dataStart + 999
 	}
-	for i, col := range sc.Columns {
+	for i, col := range plan.sc.Columns {
 		colName, err := excelize.ColumnNumberToName(i + 1)
 		if err != nil {
 			return err
 		}
-		if parts := style.SplitRole(col.Style, 0); len(parts) > 0 {
-			id, err := wb.styles.Resolve(parts...)
-			if err != nil {
-				return fmt.Errorf("write: header style: %w", err)
-			}
+		if len(style.SplitRole(col.Style, 0)) > 0 {
+			id := plan.headerStyleIDs[i]
 			top := colName + strconv.Itoa(headerStart)
 			bottom := colName + strconv.Itoa(headerEnd)
 			if err := wb.f.SetCellStyle(sheet, top, bottom, id); err != nil {
 				return fmt.Errorf("write: set header style: %w", err)
 			}
 		}
-		if parts := style.SplitRole(col.Style, 1); len(parts) > 0 {
-			id, err := wb.styles.Resolve(parts...)
-			if err != nil {
-				return fmt.Errorf("write: body style: %w", err)
-			}
+		if len(style.SplitRole(col.Style, 1)) > 0 {
+			id := plan.bodyStyleIDs[i]
 			top := colName + strconv.Itoa(dataStart)
 			bottom := colName + strconv.Itoa(endDataRow)
 			if err := wb.f.SetCellStyle(sheet, top, bottom, id); err != nil {
@@ -860,28 +1013,16 @@ func collectExtendHeaders[T any](sc schema.Schema, rows []T) ([]string, error) {
 	return out, nil
 }
 
-func applyHeaderMerges(wb *Workbook, sheet string, lyt layout.Layout, headerStart, nCols int, sw *excelize.StreamWriter) error {
-	m, ok := lyt.(layout.Merger)
-	if !ok {
-		return nil
-	}
-	for _, mg := range m.HeaderMerges(headerStart, nCols) {
-		from, err := excelize.CoordinatesToCellName(mg.From+1, mg.Row)
-		if err != nil {
-			return err
-		}
-		to, err := excelize.CoordinatesToCellName(mg.To+1, mg.Row)
-		if err != nil {
-			return err
-		}
+func applyHeaderMerges(wb *Workbook, sheet string, merges []resolvedMerge, sw *excelize.StreamWriter) error {
+	for _, mg := range merges {
 		if sw != nil {
-			if err := sw.MergeCell(from, to); err != nil {
+			if err := sw.MergeCell(mg.from, mg.to); err != nil {
 				return fmt.Errorf("write: merge: %w", err)
 			}
 
 			continue
 		}
-		if err := wb.f.MergeCell(sheet, from, to); err != nil {
+		if err := wb.f.MergeCell(sheet, mg.from, mg.to); err != nil {
 			return fmt.Errorf("write: merge: %w", err)
 		}
 	}

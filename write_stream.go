@@ -1,105 +1,145 @@
 package excelizex
 
 import (
+	"bufio"
+	"encoding/gob"
 	"fmt"
+	"io"
+	"os"
 
 	"github.com/cyclonevox/excelizex/bind"
-	"github.com/cyclonevox/excelizex/schema"
-	"github.com/cyclonevox/excelizex/style"
 	"github.com/xuri/excelize/v2"
 )
 
-func (w *WriteBuilder[T]) applyStream(plan *writePlan) error {
+type streamSpool struct {
+	file *os.File
+	rows int
+}
+
+func (s *streamSpool) close() {
+	if s == nil || s.file == nil {
+		return
+	}
+	name := s.file.Name()
+	_ = s.file.Close()
+	_ = os.Remove(name)
+	s.file = nil
+}
+
+func (s *streamSpool) rewind() error {
+	_, err := s.file.Seek(0, io.SeekStart)
+
+	return err
+}
+
+// spoolStream consumes the source before the workbook is touched so that a
+// source or export error leaves the original sheet intact. Rows are serialized
+// to a temporary file to keep memory bounded during large stream writes.
+func (w *WriteBuilder[T]) spoolStream(plan *writePlan) (*streamSpool, error) {
+	f, err := os.CreateTemp("", "excelizex-stream-*")
+	if err != nil {
+		return nil, fmt.Errorf("write: stream spool: %w", err)
+	}
+	spool := &streamSpool{file: f}
+	success := false
+	defer func() {
+		if !success {
+			spool.close()
+		}
+	}()
+	bw := bufio.NewWriter(f)
+	enc := gob.NewEncoder(bw)
+	noticeText := plan.noticeText
+	n := 0
+	var yieldErr error
+	err = w.streamFn(func(row T) error {
+		if yieldErr != nil {
+			return yieldErr
+		}
+		if n == 0 && noticeText == "" {
+			text, err := noticeFromRow(plan.sc, row)
+			if err != nil {
+				yieldErr = fmt.Errorf("write: notice: %w", err)
+
+				return yieldErr
+			}
+			noticeText = text
+		}
+		cells, err := bind.ExportRow(plan.sc, row, plan.extra...)
+		if err != nil {
+			yieldErr = err
+
+			return err
+		}
+		if err := enc.Encode(cells); err != nil {
+			yieldErr = fmt.Errorf("write: stream spool: %w", err)
+
+			return yieldErr
+		}
+		n++
+
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("write: stream: %w", err)
+	}
+	if yieldErr != nil {
+		return nil, fmt.Errorf("write: stream: %w", yieldErr)
+	}
+	if err := bw.Flush(); err != nil {
+		return nil, fmt.Errorf("write: stream spool: %w", err)
+	}
+	if err := validateDataRowCount(plan.lyt.DataStartRow(), n); err != nil {
+		return nil, err
+	}
+	plan.noticeText = noticeText
+	plan.noticeStyleID = resolveNoticeStyleID(w.sheet.wb, plan)
+	spool.rows = n
+	success = true
+
+	return spool, nil
+}
+
+func (w *WriteBuilder[T]) applyStream(plan *writePlan, spool *streamSpool) error {
 	sheet := w.sheet.name
-	sc, lyt := plan.sc, plan.lyt
+	lyt := plan.lyt
 	sw, err := w.sheet.wb.f.NewStreamWriter(sheet)
 	if err != nil {
 		return fmt.Errorf("write: stream writer: %w", err)
 	}
-	flushed := false
-	defer func() {
-		if !flushed {
-			_ = sw.Flush()
-		}
-	}()
+	headerIDs := plan.headerStyleIDs
+	bodyIDs := plan.bodyStyleIDs
+	noticeID := plan.noticeStyleID
 
-	headerIDs, err := columnStyleIDs(w.sheet.wb, sc, len(plan.extra), 0)
-	if err != nil {
-		return err
-	}
-	bodyIDs, err := columnStyleIDs(w.sheet.wb, sc, len(plan.extra), 1)
-	if err != nil {
-		return err
-	}
-	noticeID := 0
-	if w.sheet.wb.styles != nil {
-		if id, err := w.sheet.wb.styles.Resolve("notice"); err == nil {
-			noticeID = id
-		}
-	}
-
-	start, end := lyt.HeaderRows()
-	headerRows, err := lyt.RenderHeaders(plan.headers)
-	if err != nil {
-		return fmt.Errorf("write: render headers: %w", err)
-	}
-	if len(headerRows) != end-start+1 {
-		return fmt.Errorf("write: layout rendered %d header rows, HeaderRows expects %d", len(headerRows), end-start+1)
-	}
+	start, _ := lyt.HeaderRows()
+	headerRows := plan.headerRows
 	noticeText := plan.noticeText
-	headerWritten := false
-	writeHeader := func() error {
-		if headerWritten {
-			return nil
+	if row, ok := lyt.NoticeRow(); ok && noticeText != "" {
+		if err := streamSetRow(sw, row, []string{noticeText}, []int{noticeID}); err != nil {
+			return fmt.Errorf("write: notice: %w", err)
 		}
-		headerWritten = true
-		if row, ok := lyt.NoticeRow(); ok && noticeText != "" {
-			if err := streamSetRow(sw, row, []string{noticeText}, []int{noticeID}); err != nil {
-				return fmt.Errorf("write: notice: %w", err)
-			}
-		}
-		for i, row := range headerRows {
-			if err := streamSetRow(sw, start+i, anyRowToStrings(row), headerIDs); err != nil {
-				return fmt.Errorf("write: header: %w", err)
-			}
-		}
-		if err := applyHeaderMerges(w.sheet.wb, sheet, lyt, start, len(plan.headers), sw); err != nil {
-			return err
-		}
-
-		return nil
 	}
+	for i, row := range headerRows {
+		if err := streamSetRow(sw, start+i, anyRowToStrings(row), headerIDs); err != nil {
+			return fmt.Errorf("write: header: %w", err)
+		}
+	}
+	if err := applyHeaderMerges(w.sheet.wb, sheet, plan.headerMerges, sw); err != nil {
+		return err
+	}
+	if err := spool.rewind(); err != nil {
+		return fmt.Errorf("write: stream spool: %w", err)
+	}
+	dec := gob.NewDecoder(spool.file)
 	dataStart := lyt.DataStartRow()
-	n := 0
-	if w.streamFn != nil {
-		err := w.streamFn(func(row T) error {
-			if n == 0 && noticeText == "" {
-				text, err := noticeFromRow(sc, row)
-				if err != nil {
-					return fmt.Errorf("write: notice: %w", err)
-				}
-				noticeText = text
-			}
-			if err := writeHeader(); err != nil {
-				return err
-			}
-			cells, err := bind.ExportRow(sc, row, plan.extra...)
-			if err != nil {
-				return err
-			}
-			if err := streamSetRow(sw, dataStart+n, cells, bodyIDs); err != nil {
-				return err
-			}
-			n++
-
-			return nil
-		})
-		if err != nil {
+	for i := 0; i < spool.rows; i++ {
+		var cells []string
+		if err := dec.Decode(&cells); err != nil {
+			return fmt.Errorf("write: stream spool: %w", err)
+		}
+		if err := streamSetRow(sw, dataStart+i, cells, bodyIDs); err != nil {
 			return fmt.Errorf("write: stream: %w", err)
 		}
-	}
-	if err := writeHeader(); err != nil {
-		return err
 	}
 
 	if err := applyDropdowns(w.sheet.wb, sheet, lyt, plan.dropdowns); err != nil {
@@ -116,29 +156,8 @@ func (w *WriteBuilder[T]) applyStream(plan *writePlan) error {
 	if err := sw.Flush(); err != nil {
 		return fmt.Errorf("write: stream flush: %w", err)
 	}
-	flushed = true
 
 	return nil
-}
-
-func columnStyleIDs(wb *Workbook, sc schema.Schema, extra, role int) ([]int, error) {
-	ids := make([]int, len(sc.Columns)+extra)
-	if wb.styles == nil {
-		return ids, nil
-	}
-	for i, col := range sc.Columns {
-		parts := style.SplitRole(col.Style, role)
-		if len(parts) == 0 {
-			continue
-		}
-		id, err := wb.styles.Resolve(parts...)
-		if err != nil {
-			return nil, fmt.Errorf("write: style: %w", err)
-		}
-		ids[i] = id
-	}
-
-	return ids, nil
 }
 
 func streamSetRow(sw *excelize.StreamWriter, row int, values []string, styleIDs []int) error {

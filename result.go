@@ -112,7 +112,8 @@ func (r *Result) markComplete() {
 // WriteErrors rewrites the sheet keeping only failed rows and appending an error column.
 // It refuses partial results from FailFast aborts or context cancellation before
 // deleting any data rows. Existing error columns are updated in place, and the
-// upper/merged header rows and notice row are preserved.
+// upper/merged header rows, notice row and original failed-row cell styles are
+// preserved.
 func (wb *Workbook) WriteErrors(res *Result) error {
 	if res == nil || !res.HasErrors() {
 		return nil
@@ -135,6 +136,7 @@ func (wb *Workbook) WriteErrors(res *Result) error {
 	if len(headers) == 0 {
 		return fmt.Errorf("write errors: missing headers")
 	}
+	errs := res.Errors()
 	leafRow := res.headerEndRow
 	if leafRow < 1 {
 		leafRow = res.headerRow
@@ -160,7 +162,7 @@ func (wb *Workbook) WriteErrors(res *Result) error {
 	appended := false
 	if errIdx < 0 {
 		errIdx = width
-		for _, e := range res.Errors() {
+		for _, e := range errs {
 			if len(e.RawCells) > errIdx {
 				errIdx = len(e.RawCells)
 			}
@@ -174,6 +176,37 @@ func (wb *Workbook) WriteErrors(res *Result) error {
 	if err != nil {
 		return err
 	}
+
+	type failedRow struct {
+		errRow RowError
+		cells  []string
+		styles []int
+	}
+	failed := make([]failedRow, 0, len(errs))
+	for _, e := range errs {
+		rowWidth := width
+		if len(e.RawCells) > rowWidth {
+			rowWidth = len(e.RawCells)
+		}
+		styles := make([]int, rowWidth)
+		for col := 0; col < rowWidth; col++ {
+			addr, err := excelize.CoordinatesToCellName(col+1, e.Row)
+			if err != nil {
+				return fmt.Errorf("write errors: style cell: %w", err)
+			}
+			styleID, err := wb.f.GetCellStyle(sheet, addr)
+			if err != nil {
+				return fmt.Errorf("write errors: get style: %w", err)
+			}
+			styles[col] = styleID
+		}
+		failed = append(failed, failedRow{
+			errRow: e,
+			cells:  padRow(e.RawCells, rowWidth),
+			styles: styles,
+		})
+	}
+
 	var headerAddr string
 	if appended {
 		headerAddr, err = excelize.JoinCellName(errCol, leafRow)
@@ -189,27 +222,51 @@ func (wb *Workbook) WriteErrors(res *Result) error {
 	}
 
 	writeRow := res.dataStartRow
-	for _, e := range res.Errors() {
-		rowWidth := width
-		if len(e.RawCells) > rowWidth {
-			rowWidth = len(e.RawCells)
-		}
-		row := padRow(e.RawCells, rowWidth)
+	for _, fr := range failed {
 		addr, err := excelize.JoinCellName("A", writeRow)
 		if err != nil {
 			return err
 		}
-		if err := wb.f.SetSheetRow(sheet, addr, &row); err != nil {
+		if err := wb.f.SetSheetRow(sheet, addr, &fr.cells); err != nil {
 			return fmt.Errorf("write errors: set row: %w", err)
 		}
 		msgAddr, err := excelize.JoinCellName(errCol, writeRow)
 		if err != nil {
 			return err
 		}
-		if err := wb.f.SetCellStr(sheet, msgAddr, strings.Join(e.Messages, "; ")); err != nil {
+		if err := wb.f.SetCellStr(sheet, msgAddr, strings.Join(fr.errRow.Messages, "; ")); err != nil {
 			return fmt.Errorf("write errors: set error cell: %w", err)
 		}
+		if err := applyFailedRowStyles(wb.f, sheet, writeRow, fr.styles); err != nil {
+			return err
+		}
 		writeRow++
+	}
+
+	return nil
+}
+
+func applyFailedRowStyles(f *excelize.File, sheet string, row int, styles []int) error {
+	for col := 0; col < len(styles); {
+		styleID := styles[col]
+		end := col
+		for end+1 < len(styles) && styles[end+1] == styleID {
+			end++
+		}
+		if styleID != 0 {
+			from, err := excelize.CoordinatesToCellName(col+1, row)
+			if err != nil {
+				return fmt.Errorf("write errors: style cell: %w", err)
+			}
+			to, err := excelize.CoordinatesToCellName(end+1, row)
+			if err != nil {
+				return fmt.Errorf("write errors: style cell: %w", err)
+			}
+			if err := f.SetCellStyle(sheet, from, to, styleID); err != nil {
+				return fmt.Errorf("write errors: set style: %w", err)
+			}
+		}
+		col = end + 1
 	}
 
 	return nil
