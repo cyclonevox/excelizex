@@ -23,8 +23,8 @@ type ExcelFieldExporter interface {
 // discovered by name and invoked via reflect — easier to write, slower.
 
 type excelImportPlan struct {
-	fieldIdx   map[string]int // leaf field name -> method index on *T (reflect path)
-	hasCatchAll bool          // type has ExcelField with the right signature
+	fieldIdx    map[string]int // leaf field name -> method index on *T (reflect path)
+	hasCatchAll bool           // type has ExcelField with the right signature
 }
 
 type excelExportPlan struct {
@@ -76,6 +76,119 @@ func rowPointer(row reflect.Value) reflect.Value {
 	cp.Elem().Set(row)
 
 	return cp
+}
+
+// prepareImportHookReceivers allocates nil anonymous embedded pointers that can
+// hold promoted Excel hook methods. Import owns the fresh row, so initializing
+// these receivers is safe and lets promoted hooks run normally.
+func prepareImportHookReceivers(v reflect.Value) {
+	for v.IsValid() && v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return
+		}
+		v = v.Elem()
+	}
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return
+	}
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.Anonymous || !hasExcelHookMethods(f.Type) {
+			continue
+		}
+		fv := v.Field(i)
+		switch fv.Kind() {
+		case reflect.Ptr:
+			if fv.Type().Elem().Kind() != reflect.Struct {
+				continue
+			}
+			if fv.IsNil() {
+				if !fv.CanSet() {
+					continue
+				}
+				fv.Set(reflect.New(fv.Type().Elem()))
+			}
+			prepareImportHookReceivers(fv.Elem())
+		case reflect.Struct:
+			prepareImportHookReceivers(fv)
+		}
+	}
+}
+
+// hookReceiverReady reports whether every anonymous embedded pointer receiver
+// on row is non-nil. A promoted hook call through a nil embedded pointer would
+// panic, so callers guard or skip hook invocation when this is false.
+func hookReceiverReady(v reflect.Value) bool {
+	for v.IsValid() && v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return false
+		}
+		v = v.Elem()
+	}
+	if !v.IsValid() {
+		return false
+	}
+	if v.Kind() != reflect.Struct {
+		return true
+	}
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.Anonymous || !hasExcelHookMethods(f.Type) {
+			continue
+		}
+		fv := v.Field(i)
+		switch fv.Kind() {
+		case reflect.Ptr, reflect.Interface:
+			if fv.IsNil() {
+				return false
+			}
+			if fv.Kind() == reflect.Ptr && fv.Type().Elem().Kind() == reflect.Struct {
+				if !hookReceiverReady(fv.Elem()) {
+					return false
+				}
+			}
+		case reflect.Struct:
+			if !hookReceiverReady(fv) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+var excelHookTypeCache sync.Map // reflect.Type -> bool
+
+func hasExcelHookMethods(t reflect.Type) bool {
+	key := t
+	if v, ok := excelHookTypeCache.Load(key); ok {
+		return v.(bool)
+	}
+	found := false
+	if t.Kind() == reflect.Interface {
+		for i := 0; i < t.NumMethod(); i++ {
+			if strings.HasPrefix(t.Method(i).Name, "Excel") {
+				found = true
+				break
+			}
+		}
+	} else {
+		for t.Kind() == reflect.Ptr {
+			t = t.Elem()
+		}
+		pt := reflect.PointerTo(t)
+		for i := 0; i < pt.NumMethod(); i++ {
+			if strings.HasPrefix(pt.Method(i).Name, "Excel") {
+				found = true
+				break
+			}
+		}
+	}
+	actual, _ := excelHookTypeCache.LoadOrStore(key, found)
+
+	return actual.(bool)
 }
 
 func importPlanFor(structType reflect.Type) *excelImportPlan {
@@ -161,6 +274,9 @@ func isExportFieldSig(t reflect.Type) bool {
 }
 
 func tryExcelImport(row reflect.Value, fieldPath, header, raw string, catchAll ExcelFieldImporter) (handled bool, err error) {
+	if !hookReceiverReady(row) {
+		return false, nil
+	}
 	ptr := rowPointer(row)
 	if !ptr.IsValid() || ptr.IsNil() {
 		return false, nil
@@ -188,6 +304,9 @@ func invokeImportField(m reflect.Value, raw string) error {
 }
 
 func tryExcelExport(row reflect.Value, fieldPath, header string, catchAll ExcelFieldExporter) (val string, handled bool, err error) {
+	if !hookReceiverReady(row) {
+		return "", false, nil
+	}
 	ptr := rowPointer(row)
 	if !ptr.IsValid() || ptr.IsNil() {
 		return "", false, nil

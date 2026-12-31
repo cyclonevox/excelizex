@@ -159,3 +159,111 @@ func TestExportExcelCatchAll(t *testing.T) {
 		t.Fatalf("cells: %v", cells)
 	}
 }
+
+type ExcelHookBase struct {
+	Grade int `excel:"等级"`
+	Level int `excel:"级别"`
+}
+
+func (b *ExcelHookBase) ExcelGrade(raw string) error {
+	switch raw {
+	case "A":
+		b.Grade = 1
+	case "B":
+		b.Grade = 2
+	case "":
+		b.Grade = 0
+	default:
+		return fmt.Errorf("unknown grade %q", raw)
+	}
+
+	return nil
+}
+
+func (b *ExcelHookBase) ExcelExportGrade() (string, error) {
+	switch b.Grade {
+	case 1:
+		return "A", nil
+	case 2:
+		return "B", nil
+	case 0:
+		return "", nil
+	default:
+		return "", fmt.Errorf("unknown grade %d", b.Grade)
+	}
+}
+
+func (b *ExcelHookBase) ExcelField(header, raw string) (bool, error) {
+	if header != "级别" {
+		return false, nil
+	}
+	switch raw {
+	case "高":
+		b.Level = 3
+	case "低":
+		b.Level = 1
+	default:
+		return true, fmt.Errorf("bad level %q", raw)
+	}
+
+	return true, nil
+}
+
+func (b *ExcelHookBase) ExcelExportField(header string) (string, bool, error) {
+	if header != "级别" {
+		return "", false, nil
+	}
+	switch b.Level {
+	case 3:
+		return "高", true, nil
+	case 1:
+		return "低", true, nil
+	default:
+		return "", true, fmt.Errorf("bad level %d", b.Level)
+	}
+}
+
+type excelHookRow struct {
+	*ExcelHookBase
+	Name string `excel:"姓名"`
+}
+
+func TestNilEmbeddedPointerExcelHooksImportAndExport(t *testing.T) {
+	sc, err := schema.New(excelHookRow{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := bind.MatchColumns(sc, map[int]string{0: "等级", 1: "级别", 2: "姓名"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := bind.BindRow[excelHookRow](m, []string{"A", "高", "张三"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.ExcelHookBase == nil {
+		t.Fatal("nil embedded hook receiver was not initialized")
+	}
+	if row.Grade != 1 || row.Level != 3 || row.Name != "张三" {
+		t.Fatalf("row: %+v base=%+v", row, row.ExcelHookBase)
+	}
+	cells, err := bind.ExportRow(sc, row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cells) != 3 || cells[0] != "A" || cells[1] != "高" || cells[2] != "张三" {
+		t.Fatalf("cells: %v", cells)
+	}
+
+	nilRow := excelHookRow{Name: "甲"}
+	cells, err = bind.ExportRow(sc, nilRow)
+	if err != nil {
+		t.Fatalf("nil embedded export returned error: %v", err)
+	}
+	if len(cells) != 3 || cells[0] != "" || cells[1] != "" || cells[2] != "甲" {
+		t.Fatalf("nil embedded cells: %v", cells)
+	}
+	if nilRow.ExcelHookBase != nil {
+		t.Fatalf("export allocated nil embedded hook receiver: %+v", nilRow.ExcelHookBase)
+	}
+}

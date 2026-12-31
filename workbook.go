@@ -3,6 +3,7 @@ package excelizex
 import (
 	"fmt"
 	"io"
+	"reflect"
 	"sync"
 
 	"github.com/cyclonevox/excelizex/style"
@@ -51,6 +52,9 @@ func New() *Workbook {
 // Open reads a workbook from r. It does not buffer the whole stream before
 // handing it to excelize; pass size-limit options for untrusted uploads.
 func Open(r io.Reader, opts ...OpenOption) (*Workbook, error) {
+	if isNilInterface(r) {
+		return nil, fmt.Errorf("workbook: nil reader")
+	}
 	var o excelize.Options
 	for _, opt := range opts {
 		if opt != nil {
@@ -73,6 +77,9 @@ func Open(r io.Reader, opts ...OpenOption) (*Workbook, error) {
 
 // RegisterStyle adds a custom named style for write operations.
 func (wb *Workbook) RegisterStyle(s style.Style) error {
+	if wb == nil {
+		return fmt.Errorf("workbook: nil workbook")
+	}
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	if wb.styles == nil {
@@ -84,11 +91,21 @@ func (wb *Workbook) RegisterStyle(s style.Style) error {
 
 // File returns the underlying excelize file.
 func (wb *Workbook) File() *excelize.File {
+	if wb == nil {
+		return nil
+	}
+
 	return wb.f
 }
 
 // Save writes the workbook to w.
 func (wb *Workbook) Save(w io.Writer) error {
+	if wb == nil {
+		return fmt.Errorf("workbook: nil workbook")
+	}
+	if isNilInterface(w) {
+		return fmt.Errorf("workbook: nil writer")
+	}
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	if wb.f == nil {
@@ -99,6 +116,9 @@ func (wb *Workbook) Save(w io.Writer) error {
 }
 
 func (wb *Workbook) getRowsLocked(sheet string) ([][]string, error) {
+	if wb == nil {
+		return nil, fmt.Errorf("workbook: nil workbook")
+	}
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 	if wb.f == nil {
@@ -122,4 +142,17 @@ func (wb *Workbook) Close() error {
 	wb.f = nil
 
 	return err
+}
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }

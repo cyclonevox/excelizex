@@ -34,7 +34,14 @@ type ReadBuilder[T any] struct {
 
 // Validate adds row validators.
 func (r *ReadBuilder[T]) Validate(v ...Validator) *ReadBuilder[T] {
-	r.validators = append(r.validators, v...)
+	if r == nil {
+		return nil
+	}
+	for _, validator := range v {
+		if validator != nil {
+			r.validators = append(r.validators, validator)
+		}
+	}
 
 	return r
 }
@@ -44,6 +51,12 @@ func (r *ReadBuilder[T]) Validate(v ...Validator) *ReadBuilder[T] {
 // returned for configuration/header errors, FailFast aborts, or context cancellation.
 // Result.Complete reports whether every data row was scanned normally.
 func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
+	if r == nil {
+		return nil, nil, fmt.Errorf("read: nil read builder")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	sc, err := r.schemaForRead()
 	if err != nil {
 		return nil, nil, err
@@ -57,7 +70,7 @@ func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
 		return nil, nil, fmt.Errorf("read: get rows: %w", err)
 	}
 	res := newResult(r.sheet.name, lyt)
-	if err := r.checkNotice(rows, lyt, sc, res); err != nil {
+	if err := r.checkNotice(rows, lyt, res); err != nil {
 		return nil, res, err
 	}
 	headerStart, headerEnd := lyt.HeaderRows()
@@ -97,6 +110,9 @@ func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
 			continue
 		}
 		for _, v := range r.validators {
+			if v == nil {
+				continue
+			}
 			if err := v.Validate(validatorArg(&row)); err != nil {
 				res.addError(rowNum, cells, err.Error())
 				if r.failFast {
@@ -125,6 +141,12 @@ func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
 // After the workers finish, Each returns the errgroup Wait error first and then
 // checks the parent context so cancellation from the final callback is reported.
 func (r *ReadBuilder[T]) Each(ctx context.Context, fn func(Context, T) error, opts ...EachOption) (*Result, error) {
+	if r == nil {
+		return nil, fmt.Errorf("read: nil read builder")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cfg := applyReadOptions(opts)
 	cfg.concurrency = resolveConcurrency(cfg, r.concurrency)
 	if r.failFast {
@@ -148,7 +170,7 @@ func (r *ReadBuilder[T]) Each(ctx context.Context, fn func(Context, T) error, op
 
 	res := newResult(r.sheet.name, lyt)
 
-	if err := r.checkNotice(rows, lyt, sc, res); err != nil {
+	if err := r.checkNotice(rows, lyt, res); err != nil {
 		return res, err
 	}
 
@@ -206,6 +228,9 @@ func (r *ReadBuilder[T]) Each(ctx context.Context, fn func(Context, T) error, op
 				return nil
 			}
 			for _, v := range r.validators {
+				if v == nil {
+					continue
+				}
 				if err := v.Validate(validatorArg(&row)); err != nil {
 					mu.Lock()
 					res.addError(j.rowNum, j.cells, err.Error())
@@ -282,6 +307,18 @@ func validatorArg[T any](row *T) any {
 }
 
 func (r *ReadBuilder[T]) schemaForRead() (schema.Schema, error) {
+	if r == nil {
+		return schema.Schema{}, fmt.Errorf("read: nil read builder")
+	}
+	if r.sheet == nil {
+		return schema.Schema{}, fmt.Errorf("read: nil sheet")
+	}
+	if r.sheet.wb == nil {
+		return schema.Schema{}, fmt.Errorf("read: nil workbook")
+	}
+	if err := r.sheet.schemaValidationError(); err != nil {
+		return schema.Schema{}, fmt.Errorf("read: %w", err)
+	}
 	if r.sheet.schema != nil {
 		return *r.sheet.schema, nil
 	}
@@ -290,7 +327,7 @@ func (r *ReadBuilder[T]) schemaForRead() (schema.Schema, error) {
 	return schema.New(zero)
 }
 
-func (r *ReadBuilder[T]) checkNotice(rows [][]string, lyt layout.Layout, sc schema.Schema, res *Result) error {
+func (r *ReadBuilder[T]) checkNotice(rows [][]string, lyt layout.Layout, res *Result) error {
 	noticeRow, ok := lyt.NoticeRow()
 	if !ok {
 		return nil

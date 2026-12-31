@@ -1,6 +1,7 @@
 package bind_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/cyclonevox/excelizex/bind"
@@ -201,5 +202,58 @@ func TestBindEmbeddedHookPriority(t *testing.T) {
 	cells, err := bind.ExportRow(sc, got)
 	if err != nil || len(cells) != 2 || cells[0] != "L" || cells[1] != "A" {
 		t.Fatalf("cells=%v err=%v", cells, err)
+	}
+}
+
+type RegEmbedBase struct {
+	City string `excel:"城市"`
+}
+
+func TestAnonymousPointerEmbedContract(t *testing.T) {
+	type exportedRow struct {
+		*RegEmbedBase
+		Name string `excel:"姓名"`
+	}
+	sc, err := schema.New(exportedRow{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := bind.MatchColumns(sc, map[int]string{0: "姓名", 1: "城市"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := bind.BindRow[exportedRow](m, []string{"甲", "北京"})
+	if err != nil {
+		t.Fatalf("bind exported pointer embed: %v", err)
+	}
+	if got.RegEmbedBase == nil || got.City != "北京" || got.Name != "甲" {
+		t.Fatalf("got=%+v", got)
+	}
+	cells, err := bind.ExportRow(sc, got)
+	if err != nil || len(cells) != 2 || cells[0] != "北京" || cells[1] != "甲" {
+		t.Fatalf("cells=%v err=%v", cells, err)
+	}
+
+	type inner struct {
+		City string `excel:"城市"`
+	}
+	type unexportedRow struct {
+		*inner
+		Name string `excel:"姓名"`
+	}
+	if _, err := schema.New(unexportedRow{}); err == nil || !strings.Contains(err.Error(), "unexported anonymous pointer") {
+		t.Fatalf("expected schema rejection, got %v", err)
+	}
+
+	// Even a hand-built schema must fail clearly instead of panicking when the
+	// unexported embedded pointer cannot be allocated.
+	manual := schema.Schema{Columns: []schema.Column{{Header: "城市", FieldPath: "inner.City"}}}
+	manualMapping, err := bind.MatchColumns(manual, map[int]string{0: "城市"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bind.BindRow[unexportedRow](manualMapping, []string{"北京"}); err == nil ||
+		!strings.Contains(err.Error(), "cannot allocate nil pointer") {
+		t.Fatalf("expected clear bind allocation error, got %v", err)
 	}
 }

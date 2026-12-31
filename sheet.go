@@ -1,17 +1,20 @@
 package excelizex
 
 import (
+	"fmt"
+
 	"github.com/cyclonevox/excelizex/layout"
 	"github.com/cyclonevox/excelizex/schema"
 )
 
 // Sheet is a fluent handle for one worksheet.
 type Sheet struct {
-	wb     *Workbook
-	name   string
-	layout layout.Layout
-	schema *schema.Schema
-	notice string
+	wb        *Workbook
+	name      string
+	layout    layout.Layout
+	schema    *schema.Schema
+	schemaErr error
+	notice    string
 }
 
 // Sheet selects a worksheet by name.
@@ -36,8 +39,20 @@ func (s *Sheet) WithLayout(l layout.Layout) *Sheet {
 func (s *Sheet) WithSchema(sc schema.Schema) *Sheet {
 	cp := sc
 	s.schema = &cp
+	s.schemaErr = cp.Validate()
 
 	return s
+}
+
+func (s *Sheet) schemaValidationError() error {
+	if s == nil {
+		return fmt.Errorf("sheet: nil sheet")
+	}
+	if s.schemaErr != nil {
+		return s.schemaErr
+	}
+
+	return nil
 }
 
 // WithNotice sets the expected notice text for validation (optional).

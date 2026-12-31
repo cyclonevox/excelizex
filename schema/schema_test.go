@@ -1,6 +1,7 @@
 package schema_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/cyclonevox/excelizex/schema"
@@ -91,20 +92,38 @@ func TestParseAnonymousEmbed(t *testing.T) {
 }
 
 func TestParseAnonymousPointerEmbed(t *testing.T) {
-	type inner struct {
-		City string `excel:"城市"`
-	}
-	type row struct {
-		*inner
-		Name string `excel:"姓名"`
-	}
-	sc, err := schema.New(row{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(sc.Columns) != 2 {
-		t.Fatalf("columns: %d", len(sc.Columns))
-	}
+	t.Run("exported embedded pointer accepted", func(t *testing.T) {
+		type Inner struct {
+			City string `excel:"城市"`
+		}
+		type row struct {
+			*Inner
+			Name string `excel:"姓名"`
+		}
+		sc, err := schema.New(row{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sc.Columns) != 2 {
+			t.Fatalf("columns: %d", len(sc.Columns))
+		}
+	})
+	t.Run("unexported embedded pointer rejected", func(t *testing.T) {
+		type inner struct {
+			City string `excel:"城市"`
+		}
+		type row struct {
+			*inner
+			Name string `excel:"姓名"`
+		}
+		_, err := schema.New(row{})
+		if err == nil {
+			t.Fatal("expected unexported anonymous pointer embed error")
+		}
+		if !strings.Contains(err.Error(), "unexported anonymous pointer") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }
 
 func TestParseDuplicateHeader(t *testing.T) {

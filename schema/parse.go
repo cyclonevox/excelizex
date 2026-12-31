@@ -21,7 +21,12 @@ func typeOf(v any) (reflect.Type, error) {
 	return t, nil
 }
 
-func walkStruct(t reflect.Type, prefix string, s *Schema) error {
+func walkStruct(t reflect.Type, prefix string, s *Schema, stack map[reflect.Type]bool) error {
+	if stack[t] {
+		return fmt.Errorf("schema: recursive inline type cycle at %q (%s)", strings.TrimSuffix(prefix, "."), t)
+	}
+	stack[t] = true
+	defer delete(stack, t)
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
 		ft := derefType(f.Type)
@@ -31,6 +36,9 @@ func walkStruct(t reflect.Type, prefix string, s *Schema) error {
 		excelTag := f.Tag.Get("excel")
 		if excelTag == "-" {
 			continue
+		}
+		if f.Anonymous && f.Type.Kind() == reflect.Ptr && ft.Kind() == reflect.Struct && !f.IsExported() {
+			return fmt.Errorf("schema: unexported anonymous pointer embedded field %s (%s) is not supported; embed an exported pointer type or embed by value", f.Name, f.Type)
 		}
 		if excelTag == "notice" {
 			if s.Notice != "" {
@@ -44,7 +52,7 @@ func walkStruct(t reflect.Type, prefix string, s *Schema) error {
 				return fmt.Errorf("schema: inline field %s must be a struct (or *struct), got %s", f.Name, f.Type)
 			}
 			subPrefix := prefix + f.Name + "."
-			if err := walkStruct(ft, subPrefix, s); err != nil {
+			if err := walkStruct(ft, subPrefix, s, stack); err != nil {
 				return err
 			}
 			continue

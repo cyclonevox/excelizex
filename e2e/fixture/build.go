@@ -247,4 +247,3 @@ func BuildLegacyHeaderStudents(t *testing.T) *bytes.Buffer {
 func LegacyNoticeStudentsBuffer() *bytes.Buffer {
 	return legacyNoticeStudents()
 }
-
