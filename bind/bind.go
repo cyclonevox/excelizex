@@ -24,6 +24,9 @@ type Entry struct {
 
 // MatchColumns maps schema headers to physical column indexes.
 func MatchColumns(sc schema.Schema, headers map[int]string) (Mapping, error) {
+	if err := sc.Validate(); err != nil {
+		return Mapping{}, err
+	}
 	headerToIndex := make(map[string]int, len(headers))
 	seen := make(map[int]struct{})
 	maxIdx := -1
@@ -86,9 +89,13 @@ func BindRow[T any](m Mapping, cells []string) (T, error) {
 		t = t.Elem()
 	}
 	v := reflect.New(t)
+	plan := importPlanFor(t)
+	prepareImportHookReceivers(v.Elem())
 	var catchAll ExcelFieldImporter
-	if ca, ok := v.Interface().(ExcelFieldImporter); ok {
-		catchAll = ca
+	if plan.hasCatchAll && hookPathReady(v.Elem(), plan.catchAllPath) {
+		if ca, ok := v.Interface().(ExcelFieldImporter); ok {
+			catchAll = ca
+		}
 	}
 	if err := bindValue(v.Elem(), m, cells, catchAll); err != nil {
 		return zero, err

@@ -49,14 +49,30 @@ func FromType(t reflect.Type) (Schema, error) {
 		return Schema{}, fmt.Errorf("schema: expected struct, got %s", t.Kind())
 	}
 	var s Schema
-	if err := walkStruct(t, "", &s); err != nil {
+	if err := walkStruct(t, "", &s, make(map[reflect.Type]bool)); err != nil {
 		return Schema{}, err
 	}
-	if err := checkDuplicateHeaders(s); err != nil {
+	if err := s.Validate(); err != nil {
 		return Schema{}, err
 	}
 
 	return s, nil
+}
+
+// Validate reports schema legality errors such as empty or duplicate headers.
+func (s Schema) Validate() error {
+	seen := make(map[string]string, len(s.Columns))
+	for _, c := range s.Columns {
+		if c.Header == "" {
+			return fmt.Errorf("schema: empty column header for field %q", c.FieldPath)
+		}
+		if prev, ok := seen[c.Header]; ok {
+			return fmt.Errorf("schema: duplicate header %q (%s and %s)", c.Header, prev, c.FieldPath)
+		}
+		seen[c.Header] = c.FieldPath
+	}
+
+	return nil
 }
 
 // ColumnByHeader returns the column with the given header, if any.
@@ -68,16 +84,4 @@ func (s Schema) ColumnByHeader(header string) (Column, bool) {
 	}
 
 	return Column{}, false
-}
-
-func checkDuplicateHeaders(s Schema) error {
-	seen := make(map[string]string, len(s.Columns))
-	for _, c := range s.Columns {
-		if prev, ok := seen[c.Header]; ok {
-			return fmt.Errorf("schema: duplicate header %q (%s and %s)", c.Header, prev, c.FieldPath)
-		}
-		seen[c.Header] = c.FieldPath
-	}
-
-	return nil
 }

@@ -1,6 +1,7 @@
 package schema_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/cyclonevox/excelizex/schema"
@@ -152,6 +153,41 @@ func TestParseNoticeFullPath(t *testing.T) {
 			}
 			if sc.Notice != tt.want {
 				t.Fatalf("notice=%q want %q", sc.Notice, tt.want)
+			}
+		})
+	}
+}
+
+type cycleNode struct {
+	Name string     `excel:"名"`
+	Next *cycleNode `excel:",inline"`
+}
+
+type cycleLeft struct {
+	Right *cycleRight `excel:",inline"`
+}
+
+type cycleRight struct {
+	Left *cycleLeft `excel:",inline"`
+	Name string     `excel:"名"`
+}
+
+func TestParseRecursiveInlineCycle(t *testing.T) {
+	tests := []struct {
+		name string
+		v    any
+	}{
+		{name: "self", v: cycleNode{}},
+		{name: "mutual", v: cycleLeft{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := schema.New(tt.v)
+			if err == nil {
+				t.Fatal("expected recursive inline type cycle error")
+			}
+			if !strings.Contains(err.Error(), "recursive inline type cycle") {
+				t.Fatalf("unexpected error: %v", err)
 			}
 		})
 	}

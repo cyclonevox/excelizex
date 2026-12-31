@@ -152,7 +152,7 @@ var (
 	benchHeaders = map[int]string{
 		0: "姓名", 1: "等级1", 2: "等级2", 3: "等级3", 4: "等级4", 5: "等级5",
 	}
-	benchCellsAB = []string{"张三", "A", "B", "A", "B", "A"}
+	benchCellsAB  = []string{"张三", "A", "B", "A", "B", "A"}
 	benchCellsNum = []string{"张三", "1", "2", "1", "2", "1"}
 )
 

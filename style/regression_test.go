@@ -118,3 +118,90 @@ func TestRegisterInvalidatesOnlyActualMembers(t *testing.T) {
 		t.Fatalf("a+b cache unexpectedly invalidated: %d want %d err=%v", sameAB, newAB, err)
 	}
 }
+
+func TestAppendPartialFontAndAlignmentPreserveBaseBooleans(t *testing.T) {
+	base := style.New("header", &excelize.Style{
+		Font:       &excelize.Font{Bold: true},
+		Alignment:  &excelize.Alignment{WrapText: true, Vertical: "center"},
+		Protection: &excelize.Protection{Locked: true},
+	})
+	fontOnly := style.New("red", &excelize.Style{
+		Font: &excelize.Font{Color: "#FF0000", Italic: true},
+	})
+	merged := base.Append(fontOnly).ExcelStyle()
+	if merged.Font == nil || !merged.Font.Bold || !merged.Font.Italic || merged.Font.Color != "#FF0000" {
+		t.Fatalf("partial font merge lost base fields: %+v", merged.Font)
+	}
+	if merged.Alignment == nil || !merged.Alignment.WrapText || merged.Alignment.Vertical != "center" {
+		t.Fatalf("partial font merge lost alignment: %+v", merged.Alignment)
+	}
+
+	alignOnly := style.New("left", &excelize.Style{
+		Alignment: &excelize.Alignment{Horizontal: "left"},
+	})
+	merged = base.Append(alignOnly).ExcelStyle()
+	if merged.Alignment == nil || !merged.Alignment.WrapText || merged.Alignment.Horizontal != "left" {
+		t.Fatalf("partial alignment merge lost WrapText: %+v", merged.Alignment)
+	}
+	if merged.Font == nil || !merged.Font.Bold {
+		t.Fatalf("partial alignment merge lost font: %+v", merged.Font)
+	}
+	if merged.Protection == nil || !merged.Protection.Locked {
+		t.Fatalf("partial alignment merge lost protection: %+v", merged.Protection)
+	}
+}
+
+func TestAppendProtectionLockedFalseIsIntentional(t *testing.T) {
+	base := style.New("header", &excelize.Style{
+		Font:       &excelize.Font{Bold: true},
+		Protection: &excelize.Protection{Locked: true, Hidden: true},
+	})
+	unlocked := style.New("unlocked", &excelize.Style{
+		Protection: &excelize.Protection{Locked: false},
+	})
+	merged := base.Append(unlocked).ExcelStyle()
+	if merged.Font == nil || !merged.Font.Bold {
+		t.Fatalf("unlocked merge lost bold: %+v", merged.Font)
+	}
+	if merged.Protection == nil || merged.Protection.Locked {
+		t.Fatalf("expected explicit Locked=false to override base: %+v", merged.Protection)
+	}
+}
+
+func TestRegistryPartialStyleKeepsBoldAndWrapText(t *testing.T) {
+	f := excelize.NewFile()
+	t.Cleanup(func() { _ = f.Close() })
+	reg := style.NewRegistry(f)
+	if err := reg.Register(style.New("header", &excelize.Style{
+		Font:      &excelize.Font{Bold: true},
+		Alignment: &excelize.Alignment{WrapText: true},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(style.New("red", &excelize.Style{
+		Font: &excelize.Font{Color: "#FF0000"},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	id, err := reg.Resolve("header", "red")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetCellStyle("Sheet1", "A1", "A1", id); err != nil {
+		t.Fatal(err)
+	}
+	styleID, err := f.GetCellStyle("Sheet1", "A1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := f.GetStyle(styleID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Font == nil || !st.Font.Bold || (st.Font.Color != "#FF0000" && st.Font.Color != "FF0000") {
+		t.Fatalf("combined font=%+v", st.Font)
+	}
+	if st.Alignment == nil || !st.Alignment.WrapText {
+		t.Fatalf("combined alignment=%+v", st.Alignment)
+	}
+}
