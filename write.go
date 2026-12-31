@@ -459,11 +459,38 @@ func (w *WriteBuilder[T]) applyCells(plan *writePlan) error {
 
 func (w *WriteBuilder[T]) schemaForWrite() (schema.Schema, error) {
 	if w.sheet.schema != nil {
-		return *w.sheet.schema, nil
+		sc := *w.sheet.schema
+		if err := validateExplicitSchema(sc); err != nil {
+			return schema.Schema{}, err
+		}
+
+		return sc, nil
 	}
 	var zero T
 
 	return schema.New(zero)
+}
+
+func validateExplicitSchema(sc schema.Schema) error {
+	if len(sc.Columns) == 0 {
+		return fmt.Errorf("write: schema: empty schema with no columns")
+	}
+	seen := make(map[string]string, len(sc.Columns))
+	for _, col := range sc.Columns {
+		header := col.Header
+		if strings.TrimSpace(header) == "" {
+			return fmt.Errorf("write: schema: empty column header for field %q", col.FieldPath)
+		}
+		if strings.TrimSpace(header) != header {
+			return fmt.Errorf("write: schema: column header %q has leading or trailing whitespace", header)
+		}
+		if prev, ok := seen[header]; ok {
+			return fmt.Errorf("write: schema: duplicate header %q (%s and %s)", header, prev, col.FieldPath)
+		}
+		seen[header] = col.FieldPath
+	}
+
+	return nil
 }
 
 func ensureSheet(wb *Workbook, name string) error {

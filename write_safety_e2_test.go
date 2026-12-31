@@ -9,6 +9,7 @@ import (
 
 	excelizex "github.com/cyclonevox/excelizex"
 	"github.com/cyclonevox/excelizex/layout"
+	"github.com/cyclonevox/excelizex/schema"
 	"github.com/xuri/excelize/v2"
 )
 
@@ -162,6 +163,106 @@ func TestApplyPrevalidatesStylesAndLayoutsBeforeMutation(t *testing.T) {
 			}
 			if !reflect.DeepEqual(rows, before) {
 				t.Fatalf("sheet mutated on prevalidation error: got %q want %q", rows, before)
+			}
+		})
+	}
+}
+
+func TestWithSchemaRejectsInvalidSchemaBeforeMutation(t *testing.T) {
+	seed := func(t *testing.T) (*excelizex.Workbook, [][]string) {
+		t.Helper()
+		wb := excelizex.New()
+		t.Cleanup(func() { _ = wb.Close() })
+		before := [][]string{{"旧表头", "旧列"}, {"旧数据", "保留"}}
+		for i, row := range before {
+			addr, err := excelize.JoinCellName("A", i+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cells := append([]string(nil), row...)
+			if err := wb.File().SetSheetRow("Sheet1", addr, &cells); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		return wb, before
+	}
+	duplicate := schema.Schema{Columns: []schema.Column{
+		{Header: "姓名", FieldPath: "Name"},
+		{Header: "姓名", FieldPath: "Age"},
+	}}
+	cases := []struct {
+		name      string
+		schema    schema.Schema
+		run       func(wb *excelizex.Workbook, sc schema.Schema) error
+		wantError string
+	}{
+		{
+			name:   "duplicate header rows",
+			schema: duplicate,
+			run: func(wb *excelizex.Workbook, sc schema.Schema) error {
+				return excelizex.Write[simpleRow](wb.Sheet("Sheet1").
+					WithLayout(layout.HeaderData{}).
+					WithSchema(sc)).
+					Rows(simpleRow{Name: "新值", Age: 1}).Apply()
+			},
+			wantError: "duplicate header",
+		},
+		{
+			name:   "duplicate header stream",
+			schema: duplicate,
+			run: func(wb *excelizex.Workbook, sc schema.Schema) error {
+				return excelizex.Write[simpleRow](wb.Sheet("Sheet1").
+					WithLayout(layout.HeaderData{}).
+					WithSchema(sc)).
+					Stream(func(yield func(simpleRow) error) error {
+						return yield(simpleRow{Name: "新值", Age: 1})
+					}).Apply()
+			},
+			wantError: "duplicate header",
+		},
+		{
+			name: "empty header rows",
+			schema: schema.Schema{Columns: []schema.Column{
+				{Header: "姓名", FieldPath: "Name"},
+				{Header: "", FieldPath: "Age"},
+			}},
+			run: func(wb *excelizex.Workbook, sc schema.Schema) error {
+				return excelizex.Write[simpleRow](wb.Sheet("Sheet1").
+					WithLayout(layout.HeaderData{}).
+					WithSchema(sc)).
+					Rows(simpleRow{Name: "新值", Age: 1}).Apply()
+			},
+			wantError: "empty column header",
+		},
+		{
+			name:   "no columns template",
+			schema: schema.Schema{},
+			run: func(wb *excelizex.Workbook, sc schema.Schema) error {
+				return excelizex.Write[simpleRow](wb.Sheet("Sheet1").
+					WithLayout(layout.HeaderData{}).
+					WithSchema(sc)).
+					Template().Apply()
+			},
+			wantError: "no columns",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wb, before := seed(t)
+			err := tc.run(wb, tc.schema)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("error %q does not contain %q", err, tc.wantError)
+			}
+			rows, err := wb.File().GetRows("Sheet1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(rows, before) {
+				t.Fatalf("sheet mutated on invalid schema: got %q want %q", rows, before)
 			}
 		})
 	}
