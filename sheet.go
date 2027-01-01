@@ -9,12 +9,11 @@ import (
 
 // Sheet is a fluent handle for one worksheet.
 type Sheet struct {
-	wb        *Workbook
-	name      string
-	layout    layout.Layout
-	schema    *schema.Schema
-	schemaErr error
-	notice    string
+	wb     *Workbook
+	name   string
+	layout layout.Layout
+	schema *schema.Schema
+	notice string
 }
 
 // Sheet selects a worksheet by name.
@@ -35,11 +34,13 @@ func (s *Sheet) WithLayout(l layout.Layout) *Sheet {
 	return s
 }
 
-// WithSchema overrides schema parsed from the row type.
+// WithSchema overrides schema parsed from the row type. The sheet stores a
+// deep copy of sc.Columns (and each column's Style slice), so later mutations
+// by the caller cannot change the sheet's schema or leave cached validation
+// results stale.
 func (s *Sheet) WithSchema(sc schema.Schema) *Sheet {
-	cp := sc
+	cp := sc.Clone()
 	s.schema = &cp
-	s.schemaErr = cp.Validate()
 
 	return s
 }
@@ -48,11 +49,11 @@ func (s *Sheet) schemaValidationError() error {
 	if s == nil {
 		return fmt.Errorf("sheet: nil sheet")
 	}
-	if s.schemaErr != nil {
-		return s.schemaErr
+	if s.schema == nil {
+		return nil
 	}
 
-	return nil
+	return s.schema.Validate()
 }
 
 // WithNotice sets the expected notice text for validation (optional).

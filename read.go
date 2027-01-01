@@ -38,7 +38,7 @@ func (r *ReadBuilder[T]) Validate(v ...Validator) *ReadBuilder[T] {
 		return nil
 	}
 	for _, validator := range v {
-		if validator != nil {
+		if !isNilInterface(validator) {
 			r.validators = append(r.validators, validator)
 		}
 	}
@@ -65,6 +65,10 @@ func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
 	if lyt == nil {
 		lyt = layout.NoticeHeaderData{}
 	}
+	dataStart, err := validateDataStartRow(lyt)
+	if err != nil {
+		return nil, nil, err
+	}
 	rows, err := r.sheet.wb.getRowsLocked(r.sheet.name)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read: get rows: %w", err)
@@ -87,7 +91,6 @@ func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
 		return nil, res, fmt.Errorf("read: %w", err)
 	}
 	res.setHeaders(mapping.Headers)
-	dataStart := lyt.DataStartRow()
 	if err := ctx.Err(); err != nil {
 		return nil, res, err
 	}
@@ -110,7 +113,7 @@ func (r *ReadBuilder[T]) Collect(ctx context.Context) ([]T, *Result, error) {
 			continue
 		}
 		for _, v := range r.validators {
-			if v == nil {
+			if isNilInterface(v) {
 				continue
 			}
 			if err := v.Validate(validatorArg(&row)); err != nil {
@@ -162,6 +165,10 @@ func (r *ReadBuilder[T]) Each(ctx context.Context, fn func(Context, T) error, op
 	if lyt == nil {
 		lyt = layout.NoticeHeaderData{}
 	}
+	dataStart, err := validateDataStartRow(lyt)
+	if err != nil {
+		return nil, err
+	}
 
 	rows, err := r.sheet.wb.getRowsLocked(r.sheet.name)
 	if err != nil {
@@ -189,8 +196,6 @@ func (r *ReadBuilder[T]) Each(ctx context.Context, fn func(Context, T) error, op
 		return res, fmt.Errorf("read: %w", err)
 	}
 	res.setHeaders(mapping.Headers)
-
-	dataStart := lyt.DataStartRow()
 
 	type job struct {
 		rowNum int
@@ -228,7 +233,7 @@ func (r *ReadBuilder[T]) Each(ctx context.Context, fn func(Context, T) error, op
 				return nil
 			}
 			for _, v := range r.validators {
-				if v == nil {
+				if isNilInterface(v) {
 					continue
 				}
 				if err := v.Validate(validatorArg(&row)); err != nil {
@@ -320,7 +325,7 @@ func (r *ReadBuilder[T]) schemaForRead() (schema.Schema, error) {
 		return schema.Schema{}, fmt.Errorf("read: %w", err)
 	}
 	if r.sheet.schema != nil {
-		return *r.sheet.schema, nil
+		return r.sheet.schema.Clone(), nil
 	}
 	var zero T
 
@@ -359,6 +364,15 @@ func sliceRows(rows [][]string, start, end int) ([][]string, error) {
 	return rows[start-1 : end], nil
 }
 
+func validateDataStartRow(lyt layout.Layout) (int, error) {
+	dataStart := lyt.DataStartRow()
+	if dataStart <= 0 {
+		return 0, fmt.Errorf("read: invalid layout data start row %d (must be >= 1)", dataStart)
+	}
+
+	return dataStart, nil
+}
+
 func isEmptyRow(cells []string) bool {
 	for _, c := range cells {
 		if strings.TrimSpace(c) != "" {
@@ -375,6 +389,9 @@ func joinRow(cells []string) string {
 
 // SetConcurrency sets default concurrency for Each (can be overridden by option).
 func (r *ReadBuilder[T]) SetConcurrency(n int) *ReadBuilder[T] {
+	if r == nil {
+		return nil
+	}
 	if n < 1 {
 		n = 1
 	}
@@ -385,6 +402,9 @@ func (r *ReadBuilder[T]) SetConcurrency(n int) *ReadBuilder[T] {
 
 // SetFailFast enables fail-fast mode for this builder.
 func (r *ReadBuilder[T]) SetFailFast() *ReadBuilder[T] {
+	if r == nil {
+		return nil
+	}
 	r.failFast = true
 
 	return r

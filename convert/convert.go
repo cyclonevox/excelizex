@@ -10,11 +10,17 @@ import (
 )
 
 // BoolTrueValues are accepted as true when parsing bool cells.
+//
+// BoolTrueValues and BoolFalseValues are exported read-only defaults: the
+// package reads them without synchronization on every To call. Callers must
+// not mutate them at runtime (especially concurrently with reads); configure
+// custom values only during single-threaded initialization.
 var BoolTrueValues = map[string]struct{}{
 	"true": {}, "1": {}, "是": {}, "yes": {}, "y": {},
 }
 
 // BoolFalseValues are accepted as false when parsing bool cells.
+// See BoolTrueValues for the read-only and concurrency contract.
 var BoolFalseValues = map[string]struct{}{
 	"false": {}, "0": {}, "否": {}, "no": {}, "n": {},
 }
