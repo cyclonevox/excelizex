@@ -75,6 +75,24 @@ func (s Schema) Validate() error {
 	return nil
 }
 
+// Clone returns a deep copy of s, including the Columns slice and every
+// column's Style slice.
+func (s Schema) Clone() Schema {
+	out := s
+	if s.Columns == nil {
+		return out
+	}
+	out.Columns = make([]Column, len(s.Columns))
+	copy(out.Columns, s.Columns)
+	for i := range out.Columns {
+		if s.Columns[i].Style != nil {
+			out.Columns[i].Style = append([]string(nil), s.Columns[i].Style...)
+		}
+	}
+
+	return out
+}
+
 // ColumnByHeader returns the column with the given header, if any.
 func (s Schema) ColumnByHeader(header string) (Column, bool) {
 	for _, c := range s.Columns {

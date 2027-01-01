@@ -84,9 +84,16 @@ func orderedHeaders(headers map[int]string, maxIdx int) []string {
 // BindRow converts aligned cell values into a new instance of T.
 func BindRow[T any](m Mapping, cells []string) (T, error) {
 	var zero T
-	t := reflect.TypeOf(zero)
+	origType := reflect.TypeOf(zero)
+	if origType == nil {
+		return zero, fmt.Errorf("bind: expected struct type, got <nil>")
+	}
+	t := origType
 	if t.Kind() == reflect.Ptr {
 		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return zero, fmt.Errorf("bind: expected struct type, got %s", t)
 	}
 	v := reflect.New(t)
 	plan := importPlanFor(t)
@@ -100,7 +107,7 @@ func BindRow[T any](m Mapping, cells []string) (T, error) {
 	if err := bindValue(v.Elem(), m, cells, catchAll); err != nil {
 		return zero, err
 	}
-	if reflect.TypeOf(zero).Kind() == reflect.Ptr {
+	if origType.Kind() == reflect.Ptr {
 		return v.Interface().(T), nil
 	}
 

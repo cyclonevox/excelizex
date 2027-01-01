@@ -2,6 +2,7 @@ package style
 
 import (
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -21,7 +22,10 @@ type DefaultStyle struct {
 	raw  *excelize.Style
 }
 
-// New creates a named style.
+// New creates a named style. If s is nil, the result is an empty named style:
+// ExcelStyle returns nil, Append treats it as an empty base and clones the
+// other style's formatting, and Registry.Resolve passes nil to excelize as the
+// default style. Callers must not mutate s after passing it to New.
 func New(name string, s *excelize.Style) *DefaultStyle {
 	return &DefaultStyle{name: name, raw: s}
 }
@@ -31,8 +35,15 @@ func (d *DefaultStyle) Name() string { return d.name }
 func (d *DefaultStyle) ExcelStyle() *excelize.Style { return d.raw }
 
 func (d *DefaultStyle) Append(other Style) Style {
-	if other == nil {
-		return d
+	if d == nil {
+		if isNilStyle(other) {
+			return nil
+		}
+
+		return &DefaultStyle{name: other.Name(), raw: cloneStyle(other.ExcelStyle())}
+	}
+	if isNilStyle(other) {
+		return &DefaultStyle{name: d.name, raw: cloneStyle(d.raw)}
 	}
 	merged := mergeStyles(d.raw, other.ExcelStyle())
 
@@ -41,10 +52,10 @@ func (d *DefaultStyle) Append(other Style) Style {
 
 func mergeStyles(a, b *excelize.Style) *excelize.Style {
 	if a == nil {
-		return b
+		return cloneStyle(b)
 	}
 	if b == nil {
-		return a
+		return cloneStyle(a)
 	}
 	out := cloneStyle(a)
 	if len(b.Border) > 0 {
@@ -279,7 +290,10 @@ func NewRegistry(f *excelize.File) *Registry {
 
 // Register adds or replaces a named style definition.
 func (r *Registry) Register(s Style) error {
-	if s == nil || s.Name() == "" {
+	if r == nil {
+		return fmt.Errorf("style: nil registry")
+	}
+	if isNilStyle(s) || s.Name() == "" {
 		return fmt.Errorf("style: invalid style")
 	}
 	name := s.Name()
@@ -291,6 +305,19 @@ func (r *Registry) Register(s Style) error {
 	}
 
 	return nil
+}
+
+func isNilStyle(s Style) bool {
+	if s == nil {
+		return true
+	}
+	v := reflect.ValueOf(s)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 func partsContain(parts []string, name string) bool {
