@@ -187,6 +187,15 @@ func (w *WriteBuilder[T]) Protect(password string) *WriteBuilder[T] {
 // companion sheet ownership, defined names, styles and layouts) are rejected
 // before the target sheet is modified.
 func (w *WriteBuilder[T]) Apply() error {
+	if w == nil {
+		return fmt.Errorf("write: nil write builder")
+	}
+	if w.sheet == nil {
+		return fmt.Errorf("write: nil sheet")
+	}
+	if w.sheet.wb == nil {
+		return fmt.Errorf("write: nil workbook")
+	}
 	w.sheet.wb.mu.Lock()
 	defer w.sheet.wb.mu.Unlock()
 	if w.sheet.wb.f == nil {
@@ -248,6 +257,9 @@ func (w *WriteBuilder[T]) buildPlan() (*writePlan, error) {
 		extra:   extra,
 		headers: writeHeadersList(sc, extra),
 	}
+	if err := validateColumnCount(len(plan.headers)); err != nil {
+		return nil, fmt.Errorf("write: %w", err)
+	}
 	if w.streamFn == nil {
 		noticeText := w.sheet.notice
 		if noticeText == "" && len(w.rows) > 0 {
@@ -308,9 +320,16 @@ func prepareWriteLayout(plan *writePlan) error {
 	}
 	if dataStart := plan.lyt.DataStartRow(); dataStart < 1 || dataStart > excelize.TotalRows {
 		return fmt.Errorf("write: layout data start row %d out of range", dataStart)
+	} else if dataStart <= end {
+		return fmt.Errorf("write: layout data start row %d must follow header rows %d-%d", dataStart, start, end)
 	}
-	if row, ok := plan.lyt.NoticeRow(); ok && (row < 1 || row > excelize.TotalRows) {
-		return fmt.Errorf("write: layout notice row %d out of range", row)
+	if row, ok := plan.lyt.NoticeRow(); ok {
+		if row < 1 || row > excelize.TotalRows {
+			return fmt.Errorf("write: layout notice row %d out of range", row)
+		}
+		if row >= start {
+			return fmt.Errorf("write: layout notice row %d must precede header rows %d-%d", row, start, end)
+		}
 	}
 	rows, err := plan.lyt.RenderHeaders(plan.headers)
 	if err != nil {
@@ -320,9 +339,20 @@ func prepareWriteLayout(plan *writePlan) error {
 	if len(rows) != wantRows {
 		return fmt.Errorf("write: layout rendered %d header rows, HeaderRows expects %d", len(rows), wantRows)
 	}
+	for i, row := range rows {
+		if err := validateColumnCount(len(row)); err != nil {
+			return fmt.Errorf("write: header row %d: %w", start+i, err)
+		}
+	}
 	plan.headerRows = rows
 	if m, ok := plan.lyt.(layout.Merger); ok {
 		for _, mg := range m.HeaderMerges(start, len(plan.headers)) {
+			if mg.Row < start || mg.Row > end {
+				return fmt.Errorf("write: merge row %d outside header rows %d-%d", mg.Row, start, end)
+			}
+			if mg.From < 0 || mg.To < mg.From || mg.To >= len(plan.headers) {
+				return fmt.Errorf("write: merge columns %d-%d out of range for %d header columns", mg.From, mg.To, len(plan.headers))
+			}
 			from, err := excelize.CoordinatesToCellName(mg.From+1, mg.Row)
 			if err != nil {
 				return fmt.Errorf("write: merge: %w", err)
@@ -475,19 +505,24 @@ func validateExplicitSchema(sc schema.Schema) error {
 	if len(sc.Columns) == 0 {
 		return fmt.Errorf("write: schema: empty schema with no columns")
 	}
-	seen := make(map[string]string, len(sc.Columns))
+	if err := validateColumnCount(len(sc.Columns)); err != nil {
+		return fmt.Errorf("write: schema: %w", err)
+	}
+	if err := sc.Validate(); err != nil {
+		return fmt.Errorf("write: %w", err)
+	}
 	for _, col := range sc.Columns {
-		header := col.Header
-		if strings.TrimSpace(header) == "" {
-			return fmt.Errorf("write: schema: empty column header for field %q", col.FieldPath)
+		if strings.TrimSpace(col.Header) != col.Header {
+			return fmt.Errorf("write: schema: column header %q has leading or trailing whitespace", col.Header)
 		}
-		if strings.TrimSpace(header) != header {
-			return fmt.Errorf("write: schema: column header %q has leading or trailing whitespace", header)
-		}
-		if prev, ok := seen[header]; ok {
-			return fmt.Errorf("write: schema: duplicate header %q (%s and %s)", header, prev, col.FieldPath)
-		}
-		seen[header] = col.FieldPath
+	}
+
+	return nil
+}
+
+func validateColumnCount(n int) error {
+	if n > excelize.MaxColumns {
+		return fmt.Errorf("%d columns exceed sheet column limit %d", n, excelize.MaxColumns)
 	}
 
 	return nil
@@ -644,6 +679,10 @@ func quoteSheetForFormula(name string) string {
 	return "'" + strings.ReplaceAll(name, "'", "''") + "'"
 }
 
+func escapeFormulaXML(formula string) string {
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(formula)
+}
+
 func noticeFromRow[T any](sc schema.Schema, row T) (string, error) {
 	if sc.Notice == "" {
 		return "", nil
@@ -755,6 +794,7 @@ func applyDropdowns(wb *Workbook, sheet string, lyt layout.Layout, specs []resol
 			return err
 		}
 		formula := fmt.Sprintf("%s!$A$%d:$%s$%d", quoteSheetForFormula(optionsSheet), i+1, endCol, i+1)
+		formula = escapeFormulaXML(formula)
 		dv := excelize.NewDataValidation(true)
 		dv.Sqref = fmt.Sprintf("%s%d:%s1048576", spec.colName, dataStart, spec.colName)
 		dv.SetSqrefDropList(formula)
@@ -812,6 +852,7 @@ func (w *WriteBuilder[T]) resolveExtraHeaders(sc schema.Schema) ([]string, error
 
 func (w *WriteBuilder[T]) resolveValidationPlan(plan *writePlan, names []excelize.DefinedName) error {
 	childSet := make(map[string]struct{}, len(w.cascades))
+	treeCols := 0
 	for _, c := range w.cascades {
 		if c.child == "" || c.parent == "" {
 			return fmt.Errorf("write: cascade: empty header")
@@ -826,6 +867,10 @@ func (w *WriteBuilder[T]) resolveValidationPlan(plan *writePlan, names []exceliz
 		if len(c.tree) == 0 {
 			return fmt.Errorf("write: cascade %q: empty tree", c.child)
 		}
+		if treeCols+len(c.tree) > excelize.MaxColumns {
+			return fmt.Errorf("write: cascade %q: %d tree columns exceed sheet column limit %d", c.child, treeCols+len(c.tree), excelize.MaxColumns)
+		}
+		treeCols += len(c.tree)
 	}
 	explicit := make(map[string]struct{}, len(w.dropdowns))
 	for _, d := range w.dropdowns {
@@ -841,6 +886,9 @@ func (w *WriteBuilder[T]) resolveValidationPlan(plan *writePlan, names []exceliz
 		}
 		if len(d.options) == 0 {
 			return fmt.Errorf("write: dropdown %q: empty options", d.header)
+		}
+		if len(d.options) > excelize.MaxColumns {
+			return fmt.Errorf("write: dropdown %q: %d options exceed sheet column limit %d", d.header, len(d.options), excelize.MaxColumns)
 		}
 		colName, err := excelize.ColumnNumberToName(colIdx + 1)
 		if err != nil {
@@ -897,6 +945,9 @@ func (w *WriteBuilder[T]) resolveValidationPlan(plan *writePlan, names []exceliz
 			children := c.tree[parentVal]
 			if len(children) == 0 {
 				return fmt.Errorf("write: cascade %q: no options for %q", c.child, parentVal)
+			}
+			if len(children) > excelize.TotalRows {
+				return fmt.Errorf("write: cascade %q: %d options for %q exceed sheet row limit %d", c.child, len(children), parentVal, excelize.TotalRows)
 			}
 			for _, child := range children {
 				if strings.TrimSpace(child) == "" {
